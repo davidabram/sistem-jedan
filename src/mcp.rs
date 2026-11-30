@@ -19,15 +19,16 @@ use crate::decisions::{
     Client, MAX_NESTING_DEPTH, MAX_QUESTION_NAME_LEN, MIN_CHOICES, MIN_SCORE_LEVELS,
 };
 use crate::diagnostic;
-use crate::js::{
-    self, CALL_LIMIT_KIND, INPUT_BUDGET_KIND, INVALID_INPUT_KIND, JsError, OUT_OF_MEMORY_KIND,
-    PROVIDER_NOT_CONFIGURED_KIND, SYSTEM1_ERROR, System1, TIMEOUT_KIND,
-};
+use crate::js::{self, JsError, OUT_OF_MEMORY_KIND, SYSTEM1_ERROR, TIMEOUT_KIND};
 use crate::memory;
+use crate::system1::{
+    self, CALL_LIMIT_KIND, INPUT_BUDGET_KIND, INVALID_INPUT_KIND, PROVIDER_NOT_CONFIGURED_KIND,
+    System1,
+};
 
 const EXECUTE: &str = "execute";
 const MAX_SOURCE_BYTES: usize = BYTES_PER_MIB;
-const MAX_DECISION_INPUT_MIB: usize = js::MAX_DECISION_INPUT_BYTES / BYTES_PER_MIB;
+const MAX_DECISION_INPUT_MIB: usize = system1::MAX_DECISION_INPUT_BYTES / BYTES_PER_MIB;
 const MAX_EXECUTE_RESULT_MIB: usize = js::MAX_EXECUTE_RESULT_BYTES / BYTES_PER_MIB;
 
 #[derive(JsonSchema)]
