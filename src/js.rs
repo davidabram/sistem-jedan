@@ -218,10 +218,16 @@ async fn decide<'js>(
     request: &ValidatedRequest,
     execution: &Execution,
 ) -> rquickjs::Result<Value<'js>> {
-    let response = system1
-        .decide(request, || execution.check())
-        .await?
+    let inference = system1
+        .acquire()
+        .await
         .map_err(|error| throw(ctx, &error))?;
+    execution.check()?;
+    let response = inference
+        .decide(request)
+        .await
+        .map_err(|error| throw(ctx, &error))?;
+    execution.check()?;
     let json = serde_json::to_string(&response)
         .map_err(|error| throw(ctx, &DecideError::Encode(error)))?;
     ctx.json_parse(json)

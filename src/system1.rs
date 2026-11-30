@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::config::BYTES_PER_MIB;
 use crate::decisions::{self, DecisionsError, RequestError, Response, ValidatedRequest};
@@ -24,6 +24,12 @@ pub(super) struct System1 {
 pub(super) struct Budget {
     calls: u32,
     input_bytes: usize,
+}
+
+/// A global inference permit held for one decision.
+pub(super) struct Inference<'a> {
+    client: &'a decisions::Client,
+    _permit: SemaphorePermit<'a>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,30 +146,34 @@ impl System1 {
         Ok(request)
     }
 
-    /// Sends an admitted request to the provider under the global inference
-    /// limit.
+    /// Waits for a global inference permit.
     ///
-    /// `check` runs after an inference permit is acquired and again after the
-    /// provider responds. Its error is returned in the outer result.
-    pub(super) async fn decide<E>(
-        &self,
-        request: &ValidatedRequest,
-        check: impl Fn() -> Result<(), E>,
-    ) -> Result<Result<Response, DecideError>, E> {
-        let Some(client) = self.client.as_ref() else {
-            return Ok(Err(DecideError::ProviderNotConfigured));
-        };
-        let Ok(permit) = self.permits.acquire().await else {
-            return Ok(Err(DecideError::LimiterClosed));
-        };
-        check()?;
-        let response = match client.decide(request).await {
-            Ok(response) => response,
-            Err(error) => return Ok(Err(DecideError::Decisions(error))),
-        };
-        drop(permit);
-        check()?;
-        Ok(Ok(response))
+    /// Check execution cancellation and deadlines after this returns, before
+    /// calling [`Inference::decide`].
+    pub(super) async fn acquire(&self) -> Result<Inference<'_>, DecideError> {
+        let client = self
+            .client
+            .as_ref()
+            .ok_or(DecideError::ProviderNotConfigured)?;
+        let permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| DecideError::LimiterClosed)?;
+        Ok(Inference {
+            client,
+            _permit: permit,
+        })
+    }
+}
+
+impl Inference<'_> {
+    /// Sends an admitted request to the provider and releases the permit.
+    pub(super) async fn decide(self, request: &ValidatedRequest) -> Result<Response, DecideError> {
+        self.client
+            .decide(request)
+            .await
+            .map_err(DecideError::Decisions)
     }
 }
 
@@ -173,8 +183,6 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-
-    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::config;
@@ -314,14 +322,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_provider_rejects_decide() {
+    async fn missing_provider_rejects_acquire() {
         let system1 = system1(None, 1, 1000);
-        let budget = Cell::new(system1.budget());
-        let request = system1.admit(&budget, VALID).unwrap();
-        let result = system1.decide(&request, || Ok::<_, ()>(())).await;
         assert!(matches!(
-            result,
-            Ok(Err(DecideError::ProviderNotConfigured))
+            system1.acquire().await,
+            Err(DecideError::ProviderNotConfigured)
         ));
     }
 
@@ -337,33 +342,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_while_waiting_for_permit_prevents_dispatch() {
+    async fn acquire_waits_for_permit_without_dispatching() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("https://{}/", listener.local_addr().unwrap());
         let system1 = system1(Some(client(&endpoint)), 1, 1000);
-        let budget = Cell::new(system1.budget());
-        let request = system1.admit(&budget, VALID).unwrap();
         let held = system1.permits.acquire().await.unwrap();
-        let cancellation = CancellationToken::new();
-        let mut decision = std::pin::pin!(system1.decide(&request, || {
-            if cancellation.is_cancelled() {
-                Err("cancelled")
-            } else {
-                Ok(())
-            }
-        }));
+        let mut acquire = std::pin::pin!(system1.acquire());
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), decision.as_mut())
+            tokio::time::timeout(Duration::from_millis(50), acquire.as_mut())
                 .await
                 .is_err()
         );
-        cancellation.cancel();
         drop(held);
-        let result = tokio::time::timeout(Duration::from_secs(5), decision)
+        let inference = tokio::time::timeout(Duration::from_secs(5), acquire)
             .await
+            .unwrap()
             .unwrap();
-        assert!(matches!(result, Err("cancelled")));
+        drop(inference);
+        assert_eq!(system1.permits.available_permits(), 1);
         assert_eq!(
             listener.accept().err().map(|error| error.kind()),
             Some(ErrorKind::WouldBlock)
