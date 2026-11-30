@@ -293,4 +293,6 @@ nix fmt flake.nix
 
 The development shell also provides Zig 0.17.1 and the Roc 0.1.0 CLI for the upcoming Roc runtime. Neither is part of the package.
 
+`tests/roc_echo.rs` runs the official Roc 0.1.0 `echo.wasm` interpreter in Wasmtime. Nix fetches and decompresses the artifact and sets `ROC_ECHO_WASM` in the development shell and in `nix flake check`. The test fails without it. Wasmtime is a dev-dependency only.
+
 MCP traffic goes over stdio, logs go to stderr, and the server exits when stdin closes. With `--http`, it runs until it gets SIGINT or SIGTERM.
