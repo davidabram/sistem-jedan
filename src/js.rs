@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -8,24 +8,19 @@ use rquickjs::function::{Async, This};
 use rquickjs::{
     AsyncContext, AsyncRuntime, CString, Ctx, Exception, Function, Object, Promise, Value, qjs,
 };
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::BYTES_PER_MIB;
 use crate::cpu::Throttle;
-use crate::decisions::{self, DecisionsError, RequestError, ValidatedRequest};
+use crate::decisions::ValidatedRequest;
 use crate::diagnostic;
 use crate::memory::LimitedAllocator;
+use crate::system1::{Budget, DecideError, System1};
 
 pub(super) const TIMEOUT_KIND: &str = "timeout";
-pub(super) const INVALID_INPUT_KIND: &str = "invalid_input";
-pub(super) const CALL_LIMIT_KIND: &str = "call_limit_exceeded";
-pub(super) const INPUT_BUDGET_KIND: &str = "input_budget_exceeded";
-pub(super) const PROVIDER_NOT_CONFIGURED_KIND: &str = "provider_not_configured";
 pub(super) const OUT_OF_MEMORY_KIND: &str = "out_of_memory";
 const STACK_LIMIT: usize = 512 * 1024;
 pub(super) const SYSTEM1_ERROR: &str = "System1Error";
-pub(super) const MAX_DECISION_INPUT_BYTES: usize = BYTES_PER_MIB;
 pub(super) const MAX_EXECUTE_RESULT_BYTES: usize = BYTES_PER_MIB;
 
 #[derive(Clone, Copy)]
@@ -33,19 +28,6 @@ pub(super) struct Limits {
     pub(super) timeout: Duration,
     pub(super) memory_limit: NonZeroUsize,
     pub(super) vcpu_per_execution: Option<f64>,
-}
-
-pub(super) struct System1 {
-    client: Option<decisions::Client>,
-    permits: Semaphore,
-    max_calls: NonZeroU32,
-    max_input_bytes: NonZeroUsize,
-}
-
-#[derive(Clone, Copy)]
-struct Budget {
-    calls: u32,
-    input_bytes: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,28 +52,6 @@ pub(super) enum JsError {
     Json(#[from] serde_json::Error),
 }
 
-#[derive(Debug, thiserror::Error)]
-enum DecideError {
-    #[error("system1.decide() is unavailable because no [provider] is configured")]
-    ProviderNotConfigured,
-    #[error("system1.decide() may be called at most {0} times per execution")]
-    CallLimitExceeded(NonZeroU32),
-    #[error("decision input is not JSON-serializable: {0}")]
-    Unserializable(String),
-    #[error("serialized decision input exceeds the {MAX_DECISION_INPUT_BYTES} byte limit")]
-    InputTooLarge,
-    #[error("system1.decide() may admit at most {0} bytes of serialized input per execution")]
-    InputBudgetExceeded(NonZeroUsize),
-    #[error("invalid decision input: {0}")]
-    InvalidInput(#[from] RequestError),
-    #[error(transparent)]
-    Decisions(DecisionsError),
-    #[error("failed to encode the decision response: {0}")]
-    Encode(#[source] serde_json::Error),
-    #[error("the inference request limiter is closed")]
-    LimiterClosed,
-}
-
 impl JsError {
     #[must_use]
     pub(super) const fn kind(&self) -> &'static str {
@@ -106,131 +66,6 @@ impl JsError {
             Self::Engine(_) => "engine",
             Self::Json(_) => "json",
         }
-    }
-}
-
-impl DecideError {
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::ProviderNotConfigured => PROVIDER_NOT_CONFIGURED_KIND,
-            Self::CallLimitExceeded(_) => CALL_LIMIT_KIND,
-            Self::InputBudgetExceeded(_) => INPUT_BUDGET_KIND,
-            Self::Unserializable(_) | Self::InputTooLarge | Self::InvalidInput(_) => {
-                INVALID_INPUT_KIND
-            }
-            Self::Decisions(error) => error.kind(),
-            Self::Encode(_) => "encode",
-            Self::LimiterClosed => decisions::TRANSPORT_KIND,
-        }
-    }
-
-    fn throw(&self, ctx: &Ctx<'_>) -> rquickjs::Error {
-        let exception = match Exception::from_message(ctx.clone(), &diagnostic::message(self)) {
-            Ok(exception) => exception,
-            Err(error) => return error,
-        };
-        let object = exception.as_object();
-        if let Err(error) = object
-            .set("name", SYSTEM1_ERROR)
-            .and_then(|()| object.set("kind", self.kind()))
-        {
-            return error;
-        }
-        ctx.throw(exception.into_value())
-    }
-}
-
-impl System1 {
-    #[must_use]
-    pub(super) fn new(
-        client: Option<decisions::Client>,
-        max_concurrent_requests: usize,
-        max_calls: NonZeroU32,
-        max_input_bytes: NonZeroUsize,
-    ) -> Self {
-        Self {
-            client,
-            permits: Semaphore::new(max_concurrent_requests),
-            max_calls,
-            max_input_bytes,
-        }
-    }
-
-    fn prepare<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        input: Value<'js>,
-        budget: &Cell<Budget>,
-    ) -> Result<ValidatedRequest, DecideError> {
-        if self.client.is_none() {
-            return Err(DecideError::ProviderNotConfigured);
-        }
-        if budget.get().calls == 0 {
-            return Err(DecideError::CallLimitExceeded(self.max_calls));
-        }
-        if budget.get().input_bytes == 0 {
-            return Err(DecideError::InputBudgetExceeded(self.max_input_bytes));
-        }
-        let json = match ctx.json_stringify(input) {
-            Ok(Some(json)) => json.to_cstring(),
-            Ok(None) => {
-                return Err(DecideError::Unserializable(
-                    "expected an object with `state` and `questions`".to_owned(),
-                ));
-            }
-            Err(error) => Err(error),
-        }
-        .map_err(|error| DecideError::Unserializable(quickjs_message(ctx, &error)))?;
-        if json.len() > MAX_DECISION_INPUT_BYTES {
-            return Err(DecideError::InputTooLarge);
-        }
-        let current = budget.get();
-        if current.calls == 0 {
-            return Err(DecideError::CallLimitExceeded(self.max_calls));
-        }
-        let input_bytes = current
-            .input_bytes
-            .checked_sub(json.len())
-            .ok_or(DecideError::InputBudgetExceeded(self.max_input_bytes))?;
-        budget.set(Budget {
-            input_bytes,
-            ..current
-        });
-        let request = ValidatedRequest::from_json(c_bytes(&json))?;
-        let current = budget.get();
-        let calls = current
-            .calls
-            .checked_sub(1)
-            .ok_or(DecideError::CallLimitExceeded(self.max_calls))?;
-        budget.set(Budget { calls, ..current });
-        Ok(request)
-    }
-
-    async fn decide<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        request: &ValidatedRequest,
-        execution: &Execution,
-    ) -> rquickjs::Result<Value<'js>> {
-        let client = self
-            .client
-            .as_ref()
-            .ok_or_else(|| DecideError::ProviderNotConfigured.throw(ctx))?;
-        let permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| DecideError::LimiterClosed.throw(ctx))?;
-        execution.check()?;
-        let response = client
-            .decide(request)
-            .await
-            .map_err(|error| DecideError::Decisions(error).throw(ctx))?;
-        drop(permit);
-        execution.check()?;
-        let json = serde_json::to_string(&response)
-            .map_err(|error| DecideError::Encode(error).throw(ctx))?;
-        ctx.json_parse(json)
     }
 }
 
@@ -342,25 +177,78 @@ pub(super) async fn run(
     }
 }
 
+fn throw(ctx: &Ctx<'_>, error: &DecideError) -> rquickjs::Error {
+    let exception = match Exception::from_message(ctx.clone(), &diagnostic::message(error)) {
+        Ok(exception) => exception,
+        Err(error) => return error,
+    };
+    let object = exception.as_object();
+    if let Err(error) = object
+        .set("name", SYSTEM1_ERROR)
+        .and_then(|()| object.set("kind", error.kind()))
+    {
+        return error;
+    }
+    ctx.throw(exception.into_value())
+}
+
+fn prepare<'js>(
+    system1: &System1,
+    ctx: &Ctx<'js>,
+    input: Value<'js>,
+    budget: &Cell<Budget>,
+) -> Result<ValidatedRequest, DecideError> {
+    system1.preflight(budget.get())?;
+    let json = match ctx.json_stringify(input) {
+        Ok(Some(json)) => json.to_cstring(),
+        Ok(None) => {
+            return Err(DecideError::Unserializable(
+                "expected an object with `state` and `questions`".to_owned(),
+            ));
+        }
+        Err(error) => Err(error),
+    }
+    .map_err(|error| DecideError::Unserializable(quickjs_message(ctx, &error)))?;
+    system1.admit(budget, c_bytes(&json))
+}
+
+async fn decide<'js>(
+    system1: &System1,
+    ctx: &Ctx<'js>,
+    request: &ValidatedRequest,
+    execution: &Execution,
+) -> rquickjs::Result<Value<'js>> {
+    let inference = system1
+        .acquire()
+        .await
+        .map_err(|error| throw(ctx, &error))?;
+    execution.check()?;
+    let response = inference
+        .decide(request)
+        .await
+        .map_err(|error| throw(ctx, &error))?;
+    execution.check()?;
+    let json = serde_json::to_string(&response)
+        .map_err(|error| throw(ctx, &DecideError::Encode(error)))?;
+    ctx.json_parse(json)
+}
+
 fn install<'js>(
     ctx: &Ctx<'js>,
     system1: Arc<System1>,
     execution: Execution,
 ) -> rquickjs::Result<()> {
-    let budget = Cell::new(Budget {
-        calls: system1.max_calls.get(),
-        input_bytes: system1.max_input_bytes.get(),
-    });
+    let budget = Cell::new(system1.budget());
     let decide = Function::new(
         ctx.clone(),
         Async(move |ctx: Ctx<'js>, input: Value<'js>| {
-            let request = system1.prepare(&ctx, input, &budget);
+            let request = prepare(&system1, &ctx, input, &budget);
             let system1 = Arc::clone(&system1);
             let execution = execution.clone();
             async move {
                 execution.check()?;
-                let request = request.map_err(|error| error.throw(&ctx))?;
-                system1.decide(&ctx, &request, &execution).await
+                let request = request.map_err(|error| throw(&ctx, &error))?;
+                decide(&system1, &ctx, &request, &execution).await
             }
         }),
     )?

@@ -291,4 +291,6 @@ nix flake check    # builds the package and runs its cargo tests
 nix fmt flake.nix
 ```
 
+The development shell also provides Zig 0.17.1 and the Roc 0.1.0 CLI for the upcoming Roc runtime. Neither is part of the package.
+
 MCP traffic goes over stdio, logs go to stderr, and the server exits when stdin closes. With `--http`, it runs until it gets SIGINT or SIGTERM.
