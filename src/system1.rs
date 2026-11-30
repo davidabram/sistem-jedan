@@ -19,14 +19,12 @@ pub(super) struct System1 {
     max_input_bytes: NonZeroUsize,
 }
 
-/// Remaining decision calls and input bytes of one execution.
 #[derive(Clone, Copy)]
 pub(super) struct Budget {
     calls: u32,
     input_bytes: usize,
 }
 
-/// A global inference permit held for one decision.
 pub(super) struct Inference<'a> {
     client: &'a decisions::Client,
     _permit: SemaphorePermit<'a>,
@@ -86,7 +84,6 @@ impl System1 {
         }
     }
 
-    /// Returns the full budget for a new execution.
     #[must_use]
     pub(super) fn budget(&self) -> Budget {
         Budget {
@@ -95,10 +92,6 @@ impl System1 {
         }
     }
 
-    /// Rejects a decision before its input is serialized.
-    ///
-    /// Serialization may run user code that spends the budget, so
-    /// [`System1::admit`] checks it again.
     pub(super) fn preflight(&self, budget: Budget) -> Result<(), DecideError> {
         if self.client.is_none() {
             return Err(DecideError::ProviderNotConfigured);
@@ -112,10 +105,6 @@ impl System1 {
         Ok(())
     }
 
-    /// Charges serialized input to the budget, then validates it.
-    ///
-    /// Admitted input bytes are never refunded. A call is charged only once
-    /// the input validates.
     pub(super) fn admit(
         &self,
         budget: &Cell<Budget>,
@@ -146,10 +135,6 @@ impl System1 {
         Ok(request)
     }
 
-    /// Waits for a global inference permit.
-    ///
-    /// Check execution cancellation and deadlines after this returns, before
-    /// calling [`Inference::decide`].
     pub(super) async fn acquire(&self) -> Result<Inference<'_>, DecideError> {
         let client = self
             .client
@@ -168,7 +153,6 @@ impl System1 {
 }
 
 impl Inference<'_> {
-    /// Sends an admitted request to the provider and releases the permit.
     pub(super) async fn decide(self, request: &ValidatedRequest) -> Result<Response, DecideError> {
         self.client
             .decide(request)
