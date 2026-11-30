@@ -5,6 +5,8 @@ mod diagnostic;
 mod js;
 mod mcp;
 mod memory;
+#[cfg(test)]
+mod roc;
 mod system1;
 
 use std::io;

@@ -245,6 +245,28 @@ impl Client {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", provider.api_key()))
             .map_err(|_| DecisionsError::InvalidApiKey)?;
         authorization.set_sensitive(true);
+        Self::with_endpoint(provider.endpoint, provider.model, authorization, timeout)
+    }
+
+    /// Builds a client for a local plain-HTTP provider fixture, bypassing the
+    /// HTTPS endpoint validation that configuration loading enforces.
+    #[cfg(test)]
+    pub(super) fn local(endpoint: Url, timeout: Duration) -> Self {
+        Self::with_endpoint(
+            endpoint,
+            "fixture".to_owned(),
+            HeaderValue::from_static("Bearer fixture"),
+            timeout,
+        )
+        .expect("local client configuration is valid")
+    }
+
+    fn with_endpoint(
+        endpoint: Url,
+        model: String,
+        authorization: HeaderValue,
+        timeout: Duration,
+    ) -> Result<Self, DecisionsError> {
         let http = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(Policy::none())
@@ -252,8 +274,8 @@ impl Client {
             .map_err(DecisionsError::Build)?;
         Ok(Self {
             http,
-            endpoint: provider.endpoint,
-            model: provider.model,
+            endpoint,
+            model,
             authorization,
             timeout,
         })
