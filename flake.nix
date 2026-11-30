@@ -35,6 +35,20 @@
           )
         );
       toolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+      rocEcho =
+        pkgs:
+        pkgs.runCommand "roc-echo-wasm-0.1.0"
+          {
+            src = pkgs.fetchurl {
+              url = "https://github.com/roc-lang/roc/releases/download/0.1.0/echo.wasm.zst";
+              hash = "sha256-MCUkHPcADs0FKjWQwkOsvWizi6sECz+KDJ3hTLVOkKo=";
+            };
+            nativeBuildInputs = [ pkgs.zstd ];
+          }
+          ''
+            mkdir -p "$out"
+            zstd -d "$src" -o "$out/echo.wasm"
+          '';
       zig = pkgs: nixpkgs-zig.legacyPackages.${pkgs.stdenv.hostPlatform.system}.zig_0_17;
       roc =
         pkgs:
@@ -106,10 +120,14 @@
                   ./Cargo.toml
                   ./Cargo.lock
                   ./src
+                  ./tests
                 ];
               };
               cargoLock.lockFile = ./Cargo.lock;
               nativeCheckInputs = [ pkgs.cacert ];
+              preCheck = ''
+                export ROC_ECHO_WASM=${rocEcho pkgs}/echo.wasm
+              '';
               meta.mainProgram = "sistem-jedan";
             };
       });
@@ -125,6 +143,7 @@
             (zig pkgs)
             (roc pkgs)
           ];
+          ROC_ECHO_WASM = "${rocEcho pkgs}/echo.wasm";
         };
       });
 

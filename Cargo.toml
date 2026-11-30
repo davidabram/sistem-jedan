@@ -20,5 +20,11 @@ toml = { version = "1.2.1", default-features = false, features = ["std", "serde"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
+[dev-dependencies]
+wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }
+
+[profile.dev.package."*"]
+opt-level = 3
+
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
