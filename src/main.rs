@@ -2,10 +2,9 @@ mod config;
 mod cpu;
 mod decisions;
 mod diagnostic;
-mod js;
-mod mcp;
-mod memory;
 #[cfg(test)]
+mod fixture;
+mod mcp;
 mod roc;
 mod system1;
 
@@ -13,23 +12,31 @@ use std::io;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Instant;
 
 use rmcp::ServiceExt;
 use rmcp::service::QuitReason;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio::task::JoinError;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Transport;
 
 const HTTP_PATH: &str = "/mcp";
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_ARENAS: libc::c_int = 4;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error("failed to start the Tokio runtime: {0}")]
+    Runtime(#[source] io::Error),
     #[error("configuration error: {0}")]
     Config(#[from] config::ConfigError),
     #[error("Decisions client error: {0}")]
     Decisions(#[from] decisions::DecisionsError),
+    #[error("Roc runtime initialization failed: {0}")]
+    Interpreter(#[from] roc::RocError),
     #[error("MCP initialization failed: {0}")]
     Initialize(String),
     #[error("MCP session task failed: {0}")]
@@ -44,14 +51,20 @@ enum Error {
     Http(#[source] io::Error),
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, MALLOC_ARENAS);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
 
-    match serve().await {
+    let result = tokio::runtime::Runtime::new()
+        .map_err(Error::Runtime)
+        .and_then(|runtime| runtime.block_on(serve()));
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(message = %diagnostic::message(error), "server failed");
@@ -81,7 +94,8 @@ async fn serve() -> Result<(), Error> {
     };
     tracing::info!(
         timeout_seconds = execution.limits.timeout.as_secs(),
-        memory_limit_bytes = execution.limits.memory_limit.get(),
+        memory_limit_bytes = execution.limits.memory_bytes,
+        fuel_per_execution = execution.limits.fuel,
         vcpu_per_execution = ?execution.limits.vcpu_per_execution,
         max_concurrent_requests = execution.max_concurrent_requests,
         max_concurrent_executions = execution.max_concurrent_executions,
@@ -90,7 +104,15 @@ async fn serve() -> Result<(), Error> {
         max_decision_input_total_bytes = execution.max_decision_input_total.get(),
         "execution limits"
     );
-    let server = mcp::Server::new(execution, client);
+    let started = Instant::now();
+    let interpreter = tokio::task::spawn_blocking(roc::Interpreter::load).await??;
+    interpreter.check(&execution.limits)?;
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis(),
+        minimum_memory_bytes = interpreter.minimum_memory_bytes(),
+        "compiled the Roc interpreter"
+    );
+    let server = mcp::Server::new(execution, client, interpreter);
     match config.transport {
         Transport::Stdio => serve_stdio(server).await,
         Transport::Http {
@@ -119,16 +141,7 @@ async fn serve_http(
     address: SocketAddr,
     allowed_hosts: Vec<String>,
 ) -> Result<(), Error> {
-    let mut config = StreamableHttpServerConfig::default();
-    config.allowed_hosts.extend(allowed_hosts);
-    let shutdown = config.cancellation_token.clone();
-    tracing::info!(allowed_hosts = ?config.allowed_hosts, "allowed Host headers");
-    let service = StreamableHttpService::new(
-        move || Ok(server.clone()),
-        Arc::new(LocalSessionManager::default()),
-        config,
-    );
-    let router = axum::Router::new().nest_service(HTTP_PATH, service);
+    let (router, shutdown) = http_router(server, allowed_hosts);
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|source| Error::Bind { address, source })?;
@@ -142,6 +155,25 @@ async fn serve_http(
         })
         .await
         .map_err(Error::Http)
+}
+
+fn http_router(
+    server: mcp::Server,
+    allowed_hosts: Vec<String>,
+) -> (axum::Router, CancellationToken) {
+    let mut config = StreamableHttpServerConfig::default();
+    config.allowed_hosts.extend(allowed_hosts);
+    let shutdown = config.cancellation_token.clone();
+    tracing::info!(allowed_hosts = ?config.allowed_hosts, "allowed Host headers");
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    (
+        axum::Router::new().nest_service(HTTP_PATH, service),
+        shutdown,
+    )
 }
 
 async fn shutdown_signal() {

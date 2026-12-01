@@ -5,6 +5,10 @@
 //! compile-and-run pipeline, and only adds the hosted functions that forward
 //! System1 requests, final output and diagnostics to the Rust host.
 //!
+//! `compileAndRun` returns the `main!` exit code (0 success, 1 `main!` returned
+//! an error), 253 for a runtime error, 254 when the compiler arena is exhausted
+//! and 255 for any other compilation failure.
+//!
 //! Host imports (module "env"):
 //!   diagnostic_write(ptr, len)
 //!   output_write(ptr, len) -> status (0 accepted, 1 invalid JSON, 2 too large)
@@ -35,6 +39,9 @@ const HostedFn = echo_platform.host_abi.HostedFn;
 
 const REPORT_WIDTH: u32 = 64;
 const MAX_SOURCE_LEN = 64 * 1024;
+const RUNTIME_ERROR: u8 = 253;
+const OUT_OF_MEMORY: u8 = 254;
+const COMPILATION_FAILED: u8 = 255;
 
 pub const roc_compressed_builtins = @import("compressed_builtins");
 
@@ -231,8 +238,10 @@ fn emitReport(_: ?*anyopaque, gpa: Allocator, report: *reporting.Report) void {
     var diag_writer: std.Io.Writer.Allocating = .init(gpa);
     defer diag_writer.deinit();
     var config = reporting.ReportingConfig.initColorTerminal();
+    config.color_preference = .never;
+    config.is_tty = false;
     config.max_line_width = REPORT_WIDTH;
-    reporting.renderReportToTerminal(report, &diag_writer.writer, reporting.ColorPalette.ANSI, config) catch return;
+    reporting.renderReportToPlain(report, &diag_writer.writer, config) catch return;
     const output = diag_writer.written();
     if (output.len > 0) {
         host.diagnostic_write(output.ptr, output.len);
@@ -244,7 +253,7 @@ const diagnostics_vtable = Diagnostics.VTable{
     .emitReport = &emitReport,
 };
 
-// --- Exported WASM API (same contract as echo.wasm) ---
+// --- Exported WASM API (echo.wasm contract with distinct failure codes) ---
 
 export fn init() void {
     fba = std.heap.FixedBufferAllocator.init(&wasm_heap_memory);
@@ -257,9 +266,13 @@ export fn allocateBuffer(size: usize) ?[*]u8 {
 }
 
 export fn compileAndRun(source_ptr: [*]const u8, source_len: usize) u8 {
-    if (source_len > source_copy_buf.len) return 255;
+    if (source_len > source_copy_buf.len) return COMPILATION_FAILED;
     @memcpy(source_copy_buf[0..source_len], source_ptr[0..source_len]);
-    return compileAndRunInner(source_copy_buf[0..source_len]) catch 255;
+    return compileAndRunInner(source_copy_buf[0..source_len]) catch |err| switch (err) {
+        error.EvaluationFailed => RUNTIME_ERROR,
+        error.OutOfMemory => OUT_OF_MEMORY,
+        else => COMPILATION_FAILED,
+    };
 }
 
 fn compileAndRunInner(source: []const u8) (runner.RunEchoError || error{CorruptEmbeddedBuiltins})!u8 {

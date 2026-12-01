@@ -35,20 +35,6 @@
           )
         );
       toolchain = pkgs: pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
-      rocEcho =
-        pkgs:
-        pkgs.runCommand "roc-echo-wasm-0.1.0"
-          {
-            src = pkgs.fetchurl {
-              url = "https://github.com/roc-lang/roc/releases/download/0.1.0/echo.wasm.zst";
-              hash = "sha256-MCUkHPcADs0FKjWQwkOsvWizi6sECz+KDJ3hTLVOkKo=";
-            };
-            nativeBuildInputs = [ pkgs.zstd ];
-          }
-          ''
-            mkdir -p "$out"
-            zstd -d "$src" -o "$out/echo.wasm"
-          '';
       zig = pkgs: nixpkgs-zig.legacyPackages.${pkgs.stdenv.hostPlatform.system}.zig_0_17;
       rocSystem1 =
         pkgs:
@@ -160,39 +146,88 @@
             sourceProvenance = [ pkgs.lib.sourceTypes.binaryNativeCode ];
           };
         };
+      package =
+        pkgs:
+        let
+          interpreter = rocSystem1 pkgs;
+        in
+        (pkgs.makeRustPlatform {
+          rustc = toolchain pkgs;
+          cargo = toolchain pkgs;
+        }).buildRustPackage
+          {
+            pname = "sistem-jedan";
+            version = "0.1.0";
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./Cargo.lock
+                ./README.md
+                ./src
+              ];
+            };
+            cargoLock.lockFile = ./Cargo.lock;
+            ROC_SYSTEM1_WASM = "${interpreter}/roc-system1.wasm";
+            nativeBuildInputs = [ pkgs.removeReferencesTo ];
+            postInstall = ''
+              remove-references-to -t ${toolchain pkgs} "$out/bin/sistem-jedan"
+            '';
+            disallowedReferences = [
+              interpreter
+              (toolchain pkgs)
+            ];
+            nativeCheckInputs = [ pkgs.cacert ];
+            meta.mainProgram = "sistem-jedan";
+          };
+      smoke =
+        pkgs: sistem-jedan:
+        pkgs.runCommand "sistem-jedan-smoke" { nativeBuildInputs = [ pkgs.cacert ]; } ''
+          export HOME="$TMPDIR/home"
+          bin=${pkgs.lib.getExe sistem-jedan}
+          mkfifo requests
+          "$bin" < requests > responses 2> log &
+          server=$!
+          exec 3> requests
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"execute","arguments":{"code":"main! = || {\n    Output.write!(Json.to_str({ message: \"Hello from Roc\" }))?\n    Ok({})\n}\n"}}}' >&3
+          for _ in $(seq 1200); do
+            grep -q '"id":1' responses && break
+            sleep 0.1
+          done
+          exec 3>&-
+          wait "$server"
+          cat log
+          grep -F '{"result":{"message":"Hello from Roc"}}' responses
+          printf '%s\n' '[provider]' 'endpoint = "https://example.com/"' 'model = "m"' 'api_key = "k"' \
+            '[execution]' 'memory_limit_mb = 64' > small.toml
+          if "$bin" --config small.toml < /dev/null 2> small.log; then
+            echo "startup accepted a memory limit below the interpreter minimum" >&2
+            exit 1
+          fi
+          cat small.log
+          grep -F 'set execution.memory_limit_mb to 214 or more' small.log
+          touch "$out"
+        '';
     in
     {
       packages = forAllSystems (pkgs: {
         roc-system1 = rocSystem1 pkgs;
-        default =
-          (pkgs.makeRustPlatform {
-            rustc = toolchain pkgs;
-            cargo = toolchain pkgs;
-          }).buildRustPackage
-            {
-              pname = "sistem-jedan";
-              version = "0.1.0";
-              src = pkgs.lib.fileset.toSource {
-                root = ./.;
-                fileset = pkgs.lib.fileset.unions [
-                  ./Cargo.toml
-                  ./Cargo.lock
-                  ./src
-                ];
-              };
-              cargoLock.lockFile = ./Cargo.lock;
-              nativeCheckInputs = [ pkgs.cacert ];
-              preCheck = ''
-                export ROC_ECHO_WASM=${rocEcho pkgs}/echo.wasm
-                export ROC_SYSTEM1_WASM=${rocSystem1 pkgs}/roc-system1.wasm
-              '';
-              meta.mainProgram = "sistem-jedan";
-            };
+        default = package pkgs;
       });
 
-      checks = forAllSystems (pkgs: {
-        default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-      });
+      checks = forAllSystems (
+        pkgs:
+        let
+          sistem-jedan = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        in
+        {
+          default = sistem-jedan;
+          smoke = smoke pkgs sistem-jedan;
+        }
+      );
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
@@ -201,7 +236,6 @@
             (zig pkgs)
             (roc pkgs)
           ];
-          ROC_ECHO_WASM = "${rocEcho pkgs}/echo.wasm";
           ROC_SYSTEM1_WASM = "${rocSystem1 pkgs}/roc-system1.wasm";
         };
       });
