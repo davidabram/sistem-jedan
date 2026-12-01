@@ -987,6 +987,179 @@ async fn isolates_system1_executions() {
     assert_eq!(provider.received(), 2);
 }
 
+fn request(label: &str, outcome: &str) -> ValidatedRequest {
+    let json = json!({
+        "state": { "outcome": outcome, "label": label, "value": 0.5, "delay_ms": 0 },
+        "questions": { "q": { "type": "noul", "instructions": "Decide." } },
+    });
+    ValidatedRequest::from_json(json.to_string().as_bytes()).unwrap()
+}
+
+fn execution(timeout: Duration) -> Execution {
+    Execution {
+        deadline: Instant::now() + timeout,
+        timeout,
+        cancellation: CancellationToken::new(),
+    }
+}
+
+async fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> bool {
+    let mut future = Some(future);
+    std::future::poll_fn(|context| {
+        std::task::Poll::Ready(future.take().unwrap().poll(context).is_pending())
+    })
+    .await
+}
+
+async fn permit_released(system1: &System1) {
+    let inference = tokio::time::timeout(Duration::from_secs(1), system1.acquire())
+        .await
+        .expect("inference permit was not released")
+        .unwrap();
+    drop(inference);
+}
+
+#[tokio::test]
+async fn cancellation_while_waiting_for_permit_prevents_dispatch() {
+    let provider = Provider::start().await;
+    let shared = provider.system1(1, 8, 1 << 20);
+    let execution = execution(LIMITS.timeout);
+    let held = shared.acquire().await.unwrap();
+    let mut inference = std::pin::pin!(decide(&shared, &execution, Ok(request("a", "noul"))));
+    assert!(poll_once(inference.as_mut()).await);
+    execution.cancellation.cancel();
+    drop(held);
+    assert!(matches!(inference.await, Err(RocError::Cancelled)));
+    assert_eq!(provider.received(), 0);
+    permit_released(&shared).await;
+    quick(&shared).await;
+}
+
+#[tokio::test]
+async fn deadline_while_waiting_for_permit_prevents_dispatch() {
+    let provider = Provider::start().await;
+    let shared = provider.system1(1, 8, 1 << 20);
+    let timeout = Duration::from_millis(200);
+    let execution = execution(timeout);
+    let held = shared.acquire().await.unwrap();
+    let mut inference = std::pin::pin!(decide(&shared, &execution, Ok(request("a", "noul"))));
+    assert!(poll_once(inference.as_mut()).await);
+    tokio::time::sleep_until((execution.deadline + Duration::from_millis(10)).into()).await;
+    drop(held);
+    assert!(matches!(inference.await, Err(RocError::Timeout(t)) if t == timeout));
+    assert_eq!(provider.received(), 0);
+    permit_released(&shared).await;
+    quick(&shared).await;
+}
+
+#[tokio::test]
+async fn cancellation_terminates_entire_batch() {
+    let provider = Provider::start().await;
+    let shared = provider.system1(1, 8, 1 << 20);
+    let execution = execution(LIMITS.timeout);
+    let requests = vec![
+        Ok(request("a", "noul")),
+        Err(DecideError::ProviderNotConfigured),
+        Ok(request("b", "noul")),
+        Ok(request("c", "noul")),
+    ];
+    let held = shared.acquire().await.unwrap();
+    let mut batch = std::pin::pin!(collect(
+        &shared,
+        &execution,
+        requests,
+        LIMITS.response_bytes
+    ));
+    assert!(poll_once(batch.as_mut()).await);
+    execution.cancellation.cancel();
+    drop(held);
+    assert!(matches!(batch.await, Err(RocError::Cancelled)));
+    assert_eq!(provider.received(), 0);
+    permit_released(&shared).await;
+    quick(&shared).await;
+}
+
+#[tokio::test]
+async fn cancellation_releases_in_flight_permit() {
+    let provider = Provider::start().await;
+    let shared = provider.system1(1, 8, 1 << 20);
+    let cancellation = CancellationToken::new();
+    let run = {
+        let shared = Arc::clone(&shared);
+        let cancellation = cancellation.clone();
+        let source = batch(&[
+            r#"ask("hang", "hung", 0, 0)"#,
+            r#"ask("noul", "b", 0.2, 0)"#,
+        ]);
+        tokio::spawn(async move {
+            interpreter()
+                .run(&source, LIMITS, shared, cancellation)
+                .await
+        })
+    };
+    provider
+        .wait_for(|fixture| fixture.received.load(Ordering::SeqCst) == 1)
+        .await;
+    cancellation.cancel();
+    assert!(matches!(run.await.unwrap(), Err(RocError::Cancelled)));
+    provider
+        .wait_for(|fixture| fixture.dropped.load(Ordering::SeqCst) == 1)
+        .await;
+    assert_eq!(provider.received(), 1);
+    permit_released(&shared).await;
+    quick(&shared).await;
+}
+
+#[tokio::test]
+async fn rejects_responses_over_budget_during_collection() {
+    let provider = Provider::start().await;
+    let shared = provider.system1(2, 8, 1 << 20);
+    let limit = 512 * 1024;
+    let requests = vec![
+        Ok(request("hung", "hang")),
+        Ok(request(&(600 * 1024).to_string(), "large")),
+    ];
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        collect(&shared, &execution(LIMITS.timeout), requests, limit),
+    )
+    .await
+    .expect("collection waited for the remaining batch");
+    assert!(
+        matches!(result, Err(RocError::ResponseTooLarge(l)) if l == limit),
+        "{result:?}"
+    );
+    provider
+        .wait_for(|fixture| fixture.dropped.load(Ordering::SeqCst) == 1)
+        .await;
+    assert_eq!(provider.received(), 2);
+    permit_released(&shared).await;
+    quick(&shared).await;
+}
+
+#[tokio::test]
+async fn enforces_exact_response_budget() {
+    let failed = DecideError::ProviderNotConfigured;
+    let frame =
+        1 + 2 * FRAME_HEADER_BYTES + failed.kind().len() + diagnostic::message(&failed).len();
+    let exact = FRAME_HEADER_BYTES + 2 * frame;
+    let requests = || {
+        vec![
+            Err(DecideError::ProviderNotConfigured),
+            Err(DecideError::ProviderNotConfigured),
+        ]
+    };
+    let shared = offline();
+    let execution = execution(LIMITS.timeout);
+    let response = collect(&shared, &execution, requests(), exact)
+        .await
+        .unwrap();
+    assert_eq!(response.len(), exact);
+    assert_eq!(response[..FRAME_HEADER_BYTES], 2u32.to_le_bytes());
+    let result = collect(&shared, &execution, requests(), exact - 1).await;
+    assert!(matches!(result, Err(RocError::ResponseTooLarge(l)) if l == exact - 1));
+}
+
 type ErrorCheck = fn(&RocError) -> bool;
 type OutputCheck = fn(&Result<Output, RocError>) -> bool;
 
@@ -1153,7 +1326,12 @@ async fn measurements() {
     drop(module);
     let interpreter = Interpreter::new(engine(), &wasm).unwrap();
     let mut store = interpreter
-        .store(LIMITS, offline(), CancellationToken::new())
+        .store(
+            LIMITS,
+            offline(),
+            CancellationToken::new(),
+            Instant::now() + LIMITS.timeout,
+        )
         .unwrap();
     let started = Instant::now();
     let instance = interpreter.pre.instantiate_async(&mut store).await.unwrap();

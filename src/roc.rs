@@ -2,7 +2,8 @@ use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use futures_util::future::join_all;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{
     Caller, Config, Engine, ExternType, FuncType, InstancePre, Linker, Memory, Module, Store,
@@ -107,11 +108,17 @@ pub(super) const LIMITS: Limits = Limits {
     response_bytes: 16 * 1024 * 1024,
 };
 
+#[derive(Clone)]
+struct Execution {
+    deadline: Instant,
+    timeout: Duration,
+    cancellation: CancellationToken,
+}
+
 pub(super) struct Host {
     limits: Limits,
     store_limits: StoreLimits,
-    deadline: Instant,
-    cancellation: CancellationToken,
+    execution: Execution,
     system1: Arc<System1>,
     budget: Cell<Budget>,
     pending: Option<Vec<u8>>,
@@ -140,12 +147,12 @@ pub(super) struct Interpreter {
     pre: InstancePre<Host>,
 }
 
-impl Host {
+impl Execution {
     fn check(&self) -> Result<(), RocError> {
         if self.cancellation.is_cancelled() {
             Err(RocError::Cancelled)
         } else if Instant::now() >= self.deadline {
-            Err(RocError::Timeout(self.limits.timeout))
+            Err(RocError::Timeout(self.timeout))
         } else {
             Ok(())
         }
@@ -189,6 +196,7 @@ impl Interpreter {
         limits: Limits,
         system1: Arc<System1>,
         cancellation: CancellationToken,
+        deadline: Instant,
     ) -> Result<Store<Host>, RocError> {
         let budget = Cell::new(system1.budget());
         let mut store = Store::new(
@@ -201,8 +209,11 @@ impl Interpreter {
                     .memories(1)
                     .tables(1)
                     .build(),
-                deadline: Instant::now() + limits.timeout,
-                cancellation,
+                execution: Execution {
+                    deadline,
+                    timeout: limits.timeout,
+                    cancellation,
+                },
                 system1,
                 budget,
                 pending: None,
@@ -227,7 +238,7 @@ impl Interpreter {
         cancellation: CancellationToken,
     ) -> Result<Output, RocError> {
         let deadline = Instant::now() + limits.timeout;
-        let work = self.execute(source, limits, system1, cancellation.clone());
+        let work = self.execute(source, limits, system1, cancellation.clone(), deadline);
         tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(RocError::Cancelled),
@@ -243,11 +254,12 @@ impl Interpreter {
         limits: Limits,
         system1: Arc<System1>,
         cancellation: CancellationToken,
+        deadline: Instant,
     ) -> Result<Output, RocError> {
         if source.len() > MAX_SOURCE_BYTES {
             return Err(RocError::SourceTooLarge(source.len()));
         }
-        let mut store = self.store(limits, system1, cancellation)?;
+        let mut store = self.store(limits, system1, cancellation, deadline)?;
         let instance = self
             .pre
             .instantiate_async(&mut store)
@@ -294,7 +306,7 @@ impl Interpreter {
                 stream: "diagnostics",
             })?;
         match u8::try_from(exit_code) {
-            Ok(0) => Ok(Output {
+            Ok(0) => host.execution.check().map(|()| Output {
                 stdout,
                 diagnostics,
                 result: host.output,
@@ -409,7 +421,7 @@ async fn system1_request(
     ptr: u32,
     len: u32,
 ) -> Result<u32, RocError> {
-    caller.data().check()?;
+    caller.data().execution.check()?;
     if caller.data().pending.is_some() {
         return Err(RocError::ResponseProtocol(
             "a decision response is still pending",
@@ -422,15 +434,10 @@ async fn system1_request(
     let (data, host) = memory.data_and_store_mut(&mut *caller);
     let requests = admit(host, guest_slice(data, ptr, len)?)?;
     let system1 = Arc::clone(&host.system1);
-    let results = join_all(
-        requests
-            .into_iter()
-            .map(|request| decide(&system1, request)),
-    )
-    .await;
-    let response = encode(&results, caller.data().limits.response_bytes)?;
-    let len = u32::try_from(response.len())
-        .map_err(|_| RocError::ResponseTooLarge(caller.data().limits.response_bytes))?;
+    let execution = host.execution.clone();
+    let limit = host.limits.response_bytes;
+    let response = collect(&system1, &execution, requests, limit).await?;
+    let len = u32::try_from(response.len()).map_err(|_| RocError::ResponseTooLarge(limit))?;
     caller.data_mut().pending = Some(response);
     Ok(len)
 }
@@ -504,39 +511,65 @@ fn read_len(rest: &mut &[u8]) -> Result<usize, RocError> {
 
 async fn decide(
     system1: &System1,
+    execution: &Execution,
     request: Result<ValidatedRequest, DecideError>,
-) -> Result<Vec<u8>, DecideError> {
-    let request = request?;
-    let response = system1.acquire().await?.decide(&request).await?;
-    serde_json::to_vec(&response).map_err(DecideError::Encode)
+) -> Result<Result<Vec<u8>, DecideError>, RocError> {
+    let request = match request {
+        Ok(request) => request,
+        Err(error) => return Ok(Err(error)),
+    };
+    execution.check()?;
+    let inference = match system1.acquire().await {
+        Ok(inference) => inference,
+        Err(error) => return Ok(Err(error)),
+    };
+    execution.check()?;
+    let response = inference.decide(&request).await;
+    execution.check()?;
+    Ok(response.and_then(|response| serde_json::to_vec(&response).map_err(DecideError::Encode)))
 }
 
-fn encode(results: &[Result<Vec<u8>, DecideError>], limit: usize) -> Result<Vec<u8>, RocError> {
-    let frames: Vec<(u8, &[u8], String)> = results
-        .iter()
-        .map(|result| match result {
+async fn collect(
+    system1: &System1,
+    execution: &Execution,
+    requests: Vec<Result<ValidatedRequest, DecideError>>,
+    limit: usize,
+) -> Result<Vec<u8>, RocError> {
+    let mut remaining = limit
+        .checked_sub(FRAME_HEADER_BYTES)
+        .ok_or(RocError::ResponseTooLarge(limit))?;
+    let mut frames = vec![Vec::new(); requests.len()];
+    let mut pending: FuturesUnordered<_> = requests
+        .into_iter()
+        .enumerate()
+        .map(|(index, request)| async move { (index, decide(system1, execution, request).await) })
+        .collect();
+    while let Some((index, result)) = pending.next().await {
+        let result = result?;
+        let (status, first, second) = match &result {
             Ok(json) => (DECISION_SUCCEEDED, json.as_slice(), String::new()),
             Err(error) => (
                 DECISION_FAILED,
                 error.kind().as_bytes(),
                 diagnostic::message(error),
             ),
-        })
-        .collect();
-    let total = frames.iter().fold(FRAME_HEADER_BYTES, |total, frame| {
-        total.saturating_add(1 + 2 * FRAME_HEADER_BYTES + frame.1.len() + frame.2.len())
-    });
-    if total > limit {
-        return Err(RocError::ResponseTooLarge(limit));
+        };
+        let len = 1 + 2 * FRAME_HEADER_BYTES + first.len() + second.len();
+        remaining = remaining
+            .checked_sub(len)
+            .ok_or(RocError::ResponseTooLarge(limit))?;
+        let frame = &mut frames[index];
+        frame.reserve_exact(len);
+        frame.push(status);
+        put_len(frame, first.len(), limit)?;
+        frame.extend_from_slice(first);
+        put_len(frame, second.len(), limit)?;
+        frame.extend_from_slice(second.as_bytes());
     }
-    let mut response = Vec::with_capacity(total);
+    let mut response = Vec::with_capacity(limit - remaining);
     put_len(&mut response, frames.len(), limit)?;
-    for (status, first, second) in &frames {
-        response.push(*status);
-        put_len(&mut response, first.len(), limit)?;
-        response.extend_from_slice(first);
-        put_len(&mut response, second.len(), limit)?;
-        response.extend_from_slice(second.as_bytes());
+    for frame in frames {
+        response.extend_from_slice(&frame);
     }
     Ok(response)
 }
