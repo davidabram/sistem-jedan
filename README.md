@@ -293,6 +293,6 @@ nix fmt flake.nix
 
 The development shell also provides Zig 0.17.1 and the Roc 0.1.0 CLI for the upcoming Roc runtime. Neither is part of the package.
 
-`tests/roc_echo.rs` runs the official Roc 0.1.0 `echo.wasm` interpreter in Wasmtime. Nix fetches and decompresses the artifact and sets `ROC_ECHO_WASM` in the development shell and in `nix flake check`. The test fails without it. Wasmtime is a dev-dependency only.
+The experimental Roc runtime in `src/roc.rs` is compiled only for tests. It runs two Roc 0.1.0 interpreters in Wasmtime: the official `echo.wasm`, and `roc-system1.wasm`, which `nix build .#roc-system1` builds from the pinned Roc source plus the System1 platform in `guest/` (a small patch to upstream `build.zig` and `runner.zig`, the Zig hosted-function glue and the Roc platform modules). Roc programs call `System1.decide!`, `System1.decide_all!` and `Output.write!`, and the Rust host serves them with the same System1 admission, budgets and Decisions client as QuickJS. Nix sets `ROC_ECHO_WASM` and `ROC_SYSTEM1_WASM` in the development shell and in `nix flake check`, and the tests fail without them. The first `nix develop` builds the System1 interpreter, which takes several minutes. Wasmtime is a dev-dependency only, and QuickJS remains the only runtime in the package.
 
 MCP traffic goes over stdio, logs go to stderr, and the server exits when stdin closes. With `--http`, it runs until it gets SIGINT or SIGTERM.

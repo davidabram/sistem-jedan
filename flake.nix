@@ -50,6 +50,63 @@
             zstd -d "$src" -o "$out/echo.wasm"
           '';
       zig = pkgs: nixpkgs-zig.legacyPackages.${pkgs.stdenv.hostPlatform.system}.zig_0_17;
+      rocSystem1 =
+        pkgs:
+        let
+          github =
+            owner: repo: rev: hash:
+            pkgs.fetchFromGitHub {
+              inherit
+                owner
+                repo
+                rev
+                hash
+                ;
+            };
+          zigPackages = pkgs.linkFarm "roc-0.1.0-zig-packages" {
+            "bytebox-0.0.1-SXc2sdymDwDisdVtvnk6RwklNLD8_0tN9QeOk-beQvJB" =
+              github "lukewilliamboswell" "bytebox" "a47174a91c2b03fe9f7982ca914633a15123b017"
+                "sha256-aWsZD59HV8FUhM0J8NV83i7hFOnwBJjsq8Tcpo6Sa3k=";
+            "stable_array-0.1.0-3ihgvVtnAADGV_7qnu3FIy1wTYraU_qBy17aAAOAREAx" =
+              github "lukewilliamboswell" "zig-stable-array" "62d68d6c5a4c412e2aa82fad1f90eaed061ea39b"
+                "sha256-Joqt+xPwlyR3oz+ncH/1+LQwIyayunRJ1Yt4lwGTsgQ=";
+            "zstd-1.5.7-1-KEItkAMwAAD6OKY3m0OOmXG7aL-aLUfrDqbP5J5oYapU" =
+              github "allyourcodebase" "zstd" "e1a501be57f42c541e8a5597e4b59a074dfd09a3"
+                "sha256-SID1V9gJTr2z/+kMp48+/GZ8IBW6HE695CGomF4RGOw=";
+            "N-V-__8AAGxifwAAGwXwvsnl_aOXFGLZTeYCu0WBhuEXr96u" =
+              github "facebook" "zstd" "f8745da6ff1ad1e7bab384bd1f9d742439278e99"
+                "sha256-tNFWIT9ydfozB8dWcmTMuZLCQmQudTFJIkSr0aG7S44=";
+          };
+        in
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "roc-system1-wasm";
+          version = "0.1.0";
+          src =
+            github "roc-lang" "roc" "ee835686f9eae076bee7422c26e7cf8deb20aa0e"
+              "sha256-eYy8v4RcU7+yzFRZSS17on/hErx1Czv6hIZnUdPL3ZQ=";
+          patches = [ ./guest/roc-0.1.0.patch ];
+          nativeBuildInputs = [ (zig pkgs) ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            install -m644 ${./guest/system1.zig} src/echo_platform/system1.zig
+            cp -r --no-preserve=mode ${./guest/platform} src/echo_platform/system1
+            mkdir -p "$TMPDIR/no-llvm/include" "$TMPDIR/no-llvm/lib"
+            export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+            zig build build-system1-wasm \
+              --system ${zigPackages} \
+              -Droc-deps-path="$TMPDIR/no-llvm" \
+              -Dcoverage=false \
+              -j"$NIX_BUILD_CORES"
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm644 zig-out/lib/system1/roc-system1.wasm "$out/roc-system1.wasm"
+            runHook postInstall
+          '';
+          meta.license = pkgs.lib.licenses.upl;
+        };
       roc =
         pkgs:
         let
@@ -106,6 +163,7 @@
     in
     {
       packages = forAllSystems (pkgs: {
+        roc-system1 = rocSystem1 pkgs;
         default =
           (pkgs.makeRustPlatform {
             rustc = toolchain pkgs;
@@ -120,13 +178,13 @@
                   ./Cargo.toml
                   ./Cargo.lock
                   ./src
-                  ./tests
                 ];
               };
               cargoLock.lockFile = ./Cargo.lock;
               nativeCheckInputs = [ pkgs.cacert ];
               preCheck = ''
                 export ROC_ECHO_WASM=${rocEcho pkgs}/echo.wasm
+                export ROC_SYSTEM1_WASM=${rocSystem1 pkgs}/roc-system1.wasm
               '';
               meta.mainProgram = "sistem-jedan";
             };
@@ -144,6 +202,7 @@
             (roc pkgs)
           ];
           ROC_ECHO_WASM = "${rocEcho pkgs}/echo.wasm";
+          ROC_SYSTEM1_WASM = "${rocSystem1 pkgs}/roc-system1.wasm";
         };
       });
 

@@ -21,7 +21,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
-wasmtime = { version = "51.0.0", default-features = false, features = ["cranelift", "runtime", "std"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+wasmtime = { version = "51.0.0", default-features = false, features = ["async", "cranelift", "runtime", "std", "wat"] }
 
 [profile.dev.package."*"]
 opt-level = 3

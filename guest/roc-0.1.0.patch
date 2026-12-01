@@ -1,0 +1,179 @@
+diff --git a/build.zig b/build.zig
+index e9d2ecb1d3..45e470b463 100755
+--- a/build.zig
++++ b/build.zig
+@@ -2180,6 +2180,7 @@ pub fn build(b: *std.Build) void {
+     const run_fmt_zig_step = b.step("run-fmt-zig", "Format all zig code");
+     const run_snapshot_tool_step = b.step("run-snapshot-tool", "Run the snapshot tool to update snapshot files");
+     const echo_wasm_step = b.step("build-echo-wasm", "Build the echo platform to zig-out/lib/echo/echo.wasm");
++    const system1_wasm_step = b.step("build-system1-wasm", "Build the System1 platform interpreter to zig-out/lib/system1/roc-system1.wasm");
+     const echo_wasm_archive_step = b.step("build-echo-wasm-archive", "Build echo.wasm and zstd-compress it under zig-out/lib/echo");
+     const build_test_echo_wasm_runner_step = b.step("build-test-echo-wasm-runner", "Build the echo.wasm integration test runner");
+     const build_test_echo_native_runner_step = b.step("build-test-echo-native-runner", "Build the native echo platform driver that run-test-echo-native runs");
+@@ -3836,6 +3837,26 @@ pub fn build(b: *std.Build) void {
+         }));
+         echo_wasm.step.dependOn(&write_compiled_builtins.step);
+ 
++        const system1_wasm = b.addExecutable(.{
++            .name = "roc-system1",
++            .root_module = b.createModule(.{
++                .root_source_file = b.path("src/echo_platform/system1.zig"),
++                .target = echo_wasm_target,
++                .optimize = .small,
++            }),
++        });
++        configureBackend(system1_wasm, echo_wasm_target);
++        system1_wasm.stack_size = stack_budget.roc_stack_size;
++        system1_wasm.entry = .disabled;
++        system1_wasm.rdynamic = true;
++        for ([_][]const u8{ "compile", "check", "eval", "lir", "layout", "base", "can", "reporting", "roc_target", "WasmFilesystem.zig", "compressed_builtins" }) |name| {
++            system1_wasm.root_module.addImport(name, echo_wasm.root_module.import_table.get(name).?);
++        }
++        system1_wasm.root_module.addImport("echo_platform", roc_modules.echo_platform);
++        system1_wasm.root_module.addImport("compiled_builtins", compiled_builtins_module);
++        system1_wasm.step.dependOn(&write_compiled_builtins.step);
++        system1_wasm_step.dependOn(&b.addInstallFile(system1_wasm.getEmittedBin(), "lib/system1/roc-system1.wasm").step);
++
+         const echo_wasm_install = b.addInstallFile(echo_wasm.getEmittedBin(), "lib/echo/echo.wasm");
+         echo_wasm_step.dependOn(&echo_wasm_install.step);
+ 
+diff --git a/src/echo_platform/runner.zig b/src/echo_platform/runner.zig
+index e87505a568..a2a3cbd90b 100644
+--- a/src/echo_platform/runner.zig
++++ b/src/echo_platform/runner.zig
+@@ -21,6 +21,18 @@ const Io = compile.CoreCtx;
+ const RocTarget = roc_target.RocTarget;
+ const HostedFn = echo_platform.host_abi.HostedFn;
+ 
++/// The platform a headerless app is compiled against. Defaults to the echo
++/// platform; other embedders supply their own header, platform modules and
++/// hosted functions (listed in the platform header's `hosted` order).
++pub const Platform = struct {
++    header: []const u8 = "app [main!] { pf: platform \"./.roc_echo_platform/main.roc\" }\n\n" ++
++        "import pf.Echo\n\n",
++    footer: []const u8 = "\n\necho! = |msg| Echo.line!(msg)\n",
++    main_source: []const u8 = echo_platform.platform_main_source,
++    modules: []const ExtraFile = &.{.{ .name = "Echo", .content = echo_platform.echo_module_source }},
++    hosted_fns: []const HostedFn = &.{echo_platform.echoLineHostedFn()},
++};
++
+ /// Errors that can occur while building and running the echo platform.
+ pub const RunEchoError = Allocator.Error ||
+     compile.build.InitError ||
+@@ -93,7 +105,9 @@ const sep = std.fs.path.sep_str;
+ pub const Paths = struct {
+     app_abs: []const u8 = sep ++ "app" ++ sep ++ "main.roc",
+     platform_main: []const u8 = sep ++ "app" ++ sep ++ ".roc_echo_platform" ++ sep ++ "main.roc",
+-    echo_module: []const u8 = sep ++ "app" ++ sep ++ ".roc_echo_platform" ++ sep ++ "Echo.roc",
++    /// Directory holding the platform's modules, as `<platform_dir><name>.roc`.
++    /// Must end with `std.fs.path.sep`.
++    platform_dir: []const u8 = sep ++ "app" ++ sep ++ ".roc_echo_platform" ++ sep,
+     cwd: []const u8 = sep ++ "app",
+     /// Prefix prepended to extra-file paths so `addFile("Greeting", ...)`
+     /// resolves as `<extras_prefix>Greeting.roc`. Must end with
+@@ -127,6 +141,8 @@ pub const RunOptions = struct {
+     diagnostics: Diagnostics,
+     /// Filesystem paths used by the synthetic app + embedded platform.
+     paths: Paths = .{},
++    /// Platform the synthetic app is compiled against.
++    platform: Platform = .{},
+     /// Target word width. `.u32` for wasm32 builds.
+     target_usize: base.target.TargetUsize = .u32,
+     /// Roc compilation target.
+@@ -149,11 +165,8 @@ pub fn runEcho(opts: RunOptions) RunEchoError!u8 {
+     const allocator = opts.runtime_fba.allocator();
+     const diag = opts.diagnostics;
+ 
+-    const header_str =
+-        "app [main!] { pf: platform \"./.roc_echo_platform/main.roc\" }\n\n" ++
+-        "import pf.Echo\n\n";
+-    const footer_str =
+-        "\n\necho! = |msg| Echo.line!(msg)\n";
++    const header_str = opts.platform.header;
++    const footer_str = opts.platform.footer;
+ 
+     const synthetic_source = std.mem.concat(allocator, u8, &.{ header_str, opts.source, footer_str }) catch |err| {
+         diag.step("std.mem.concat (synthetic source)", err);
+@@ -164,6 +177,7 @@ pub fn runEcho(opts: RunOptions) RunEchoError!u8 {
+         .paths = opts.paths,
+         .synthetic_app_source = synthetic_source,
+         .extras = opts.extras,
++        .platform = opts.platform,
+         .fallback = opts.fallback_io,
+     };
+ 
+@@ -290,7 +304,7 @@ pub fn runEcho(opts: RunOptions) RunEchoError!u8 {
+     };
+     defer view.deinit();
+ 
+-    return runEchoView(allocator, &view, diag, opts.std_io) catch |err| {
++    return runEchoView(allocator, &view, diag, opts.std_io, opts.platform.hosted_fns) catch |err| {
+         diag.step("runEchoView", err);
+         return err;
+     };
+@@ -301,6 +315,7 @@ fn runEchoView(
+     view: *const lir.LirImage.ProgramView,
+     diag: Diagnostics,
+     std_io: std.Io,
++    hosted_fns: []const HostedFn,
+ ) RunEchoError!u8 {
+     // HostedFn array order matters: the interpreter calls
+     // `roc_ops.hosted_fns.fns[dispatch_index]`, and a dispatch index is the
+@@ -308,9 +323,8 @@ fn runEchoView(
+     // platform's section lists only `Echo.line!`, so order is trivially
+     // correct—but additions must follow that section's order or the wrong
+     // function will be called silently. See README "Host functions".
+-    var hosted_fn_array = [_]HostedFn{echo_platform.echoLineHostedFn()};
+     var echo_env: echo_platform.EchoEnv = .{ .std_io = std_io };
+-    var roc_ops = echo_platform.makeDefaultRocOps(&echo_env, &hosted_fn_array);
++    var roc_ops = echo_platform.makeDefaultRocOps(&echo_env, @constCast(hosted_fns));
+     echo_platform.g_roc_ops = &roc_ops;
+     var cli_args_list = try echo_platform.buildCliArgs(&.{}, &roc_ops);
+     var result_buf: [16]u8 align(16) = undefined;
+@@ -340,7 +354,10 @@ fn runEchoView(
+             diag.step("interpreter.runEntrypoint", err);
+             return error.EvaluationFailed;
+         },
+-        error.Crash => roc_ops.crash(interpreter.getCrashMessage()),
++        error.Crash => {
++            diag.write(interpreter.getCrashMessage());
++            roc_ops.crash(interpreter.getCrashMessage());
++        },
+         error.OutOfMemory => {
+             diag.step("interpreter.runEntrypoint", err);
+             return error.OutOfMemory;
+@@ -383,6 +400,7 @@ pub const EchoCtx = struct {
+     paths: Paths,
+     synthetic_app_source: []const u8,
+     extras: []const ExtraFile,
++    platform: Platform,
+     fallback: Io,
+ 
+     pub fn io(self: *EchoCtx) Io {
+@@ -398,8 +416,10 @@ pub const EchoCtx = struct {
+     /// Return the content for a synthetic/embedded path, or null if not synthetic.
+     pub fn getSyntheticContent(self: *const EchoCtx, path: []const u8) ?[]const u8 {
+         if (std.mem.eql(u8, path, self.paths.app_abs)) return self.synthetic_app_source;
+-        if (std.mem.eql(u8, path, self.paths.platform_main)) return echo_platform.platform_main_source;
+-        if (std.mem.eql(u8, path, self.paths.echo_module)) return echo_platform.echo_module_source;
++        if (std.mem.eql(u8, path, self.paths.platform_main)) return self.platform.main_source;
++        for (self.platform.modules) |module| {
++            if (matchesExtra(self.paths.platform_dir, module.name, path)) return module.content;
++        }
+         for (self.extras) |ef| {
+             if (matchesExtra(self.paths.extras_prefix, ef.name, path)) return ef.content;
+         }
+@@ -415,9 +435,12 @@ pub const EchoCtx = struct {
+     /// directory that contains one. Those paths exist only in this virtual
+     /// tree, so the fallback filesystem cannot resolve them.
+     fn isVirtualTreePath(self: *const EchoCtx, path: []const u8) bool {
+-        for ([_][]const u8{ self.paths.app_abs, self.paths.platform_main, self.paths.echo_module }) |file| {
++        for ([_][]const u8{ self.paths.app_abs, self.paths.platform_main }) |file| {
+             if (virtualFileIsAtOrBelow(file, path)) return true;
+         }
++        for (self.platform.modules) |module| {
++            if (extraIsAtOrBelow(self.paths.platform_dir, module.name, path)) return true;
++        }
+         for (self.extras) |ef| {
+             if (extraIsAtOrBelow(self.paths.extras_prefix, ef.name, path)) return true;
+         }
