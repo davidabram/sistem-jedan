@@ -20,7 +20,7 @@ impl Throttle {
         }
     }
 
-    pub(super) fn pace(&mut self, deadline: Instant) {
+    pub(super) fn pace(&mut self, deadline: Instant) -> Option<Duration> {
         let wall = Instant::now();
         let cpu = thread_cpu_time();
         let earned = self.share * wall.duration_since(self.wall).as_secs_f64();
@@ -28,16 +28,17 @@ impl Throttle {
         self.credit = (self.credit + earned - consumed).min(BURST.as_secs_f64());
         self.wall = wall;
         self.cpu = cpu;
-        if self.credit < 0.0 {
-            let pause =
-                Duration::from_secs_f64((-self.credit / self.share).min(MAX_PAUSE.as_secs_f64()))
-                    .min(deadline.saturating_duration_since(wall));
-            std::thread::sleep(pause);
+        if self.credit >= 0.0 {
+            return None;
         }
+        let pause =
+            Duration::from_secs_f64((-self.credit / self.share).min(MAX_PAUSE.as_secs_f64()))
+                .min(deadline.saturating_duration_since(wall));
+        (!pause.is_zero()).then_some(pause)
     }
 }
 
-fn thread_cpu_time() -> Duration {
+pub(super) fn thread_cpu_time() -> Duration {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

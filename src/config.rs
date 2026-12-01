@@ -9,7 +9,7 @@ use reqwest::Url;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::js::Limits;
+use crate::roc::Limits;
 
 const APP_DIR: &str = "sistem-jedan";
 const CONFIG_FILE: &str = "config.toml";
@@ -94,12 +94,8 @@ pub(super) struct ExecutionSettings {
 }
 
 impl ExecutionSettings {
-    const DEFAULT: Self = Self {
-        limits: Limits {
-            timeout: Duration::from_secs(5),
-            memory_limit: NonZeroUsize::new(64 * BYTES_PER_MIB).unwrap(),
-            vcpu_per_execution: None,
-        },
+    pub(super) const DEFAULT: Self = Self {
+        limits: Limits::new(Duration::from_secs(5), 256 * BYTES_PER_MIB, None),
         max_concurrent_requests: 8,
         max_concurrent_executions: 4,
         max_calls_per_execution: NonZeroU32::new(32).unwrap(),
@@ -159,7 +155,7 @@ impl Default for RawExecution {
         let settings = ExecutionSettings::DEFAULT;
         Self {
             timeout_seconds: settings.limits.timeout.as_secs(),
-            memory_limit_mb: settings.limits.memory_limit.get() / BYTES_PER_MIB,
+            memory_limit_mb: settings.limits.memory_bytes / BYTES_PER_MIB,
             vcpu_per_execution: settings.limits.vcpu_per_execution,
             max_concurrent_requests: settings.max_concurrent_requests,
             max_concurrent_executions: settings.max_concurrent_executions,
@@ -174,10 +170,10 @@ impl RawExecution {
         if !(1..=MAX_TIMEOUT_SECONDS).contains(&self.timeout_seconds) {
             return Err(ConfigError::InvalidTimeout);
         }
-        let memory_limit = self
+        let memory_bytes = self
             .memory_limit_mb
             .checked_mul(BYTES_PER_MIB)
-            .and_then(NonZeroUsize::new)
+            .filter(|&bytes| bytes > 0)
             .ok_or(ConfigError::InvalidMemoryLimit)?;
         if self
             .vcpu_per_execution
@@ -197,11 +193,11 @@ impl RawExecution {
             .and_then(NonZeroUsize::new)
             .ok_or(ConfigError::InvalidMaxDecisionInputTotal)?;
         Ok(ExecutionSettings {
-            limits: Limits {
-                timeout: Duration::from_secs(self.timeout_seconds),
-                memory_limit,
-                vcpu_per_execution: self.vcpu_per_execution,
-            },
+            limits: Limits::new(
+                Duration::from_secs(self.timeout_seconds),
+                memory_bytes,
+                self.vcpu_per_execution,
+            ),
             max_concurrent_requests: self.max_concurrent_requests,
             max_concurrent_executions: self.max_concurrent_executions,
             max_calls_per_execution: NonZeroU32::new(self.max_calls_per_execution)

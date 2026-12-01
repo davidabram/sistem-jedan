@@ -1,36 +1,373 @@
-use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
-use reqwest::Url;
 use serde_json::json;
 
 use super::*;
-use crate::decisions;
+use crate::cpu;
+use crate::fixture::{Provider, interpreter, system1};
 use crate::system1::MAX_DECISION_INPUT_BYTES;
 
-const COMPILATION_FAILED: u8 = 255;
-const HELLO: &str = "main! = |_args| {\n    echo!(\"Hello from Roc\")\n    Ok({})\n}\n";
+const LIMITS: Limits = Limits::new(Duration::from_secs(30), 256 * BYTES_PER_MIB, None);
+const HELLO: &str = "main! = || {\n    Output.write!(Json.to_str({ message: \"Hello from Roc\" }))?\n    Ok({})\n}\n";
 const COMPUTE: &str = r#"fib = |n| if n < 2 n else fib(n - 1) + fib(n - 2)
 
-main! = |_args| {
+main! = || {
     numbers : List(I64)
     numbers = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     squares = numbers.keep_if(|n| n % 2 == 0).map(|n| n * n)
     total = squares.fold(0, |acc, n| acc + n)
     count : I64
     count = 20
-    echo!("sum=${total.to_str()} fib=${fib(count).to_str()}")
+    Output.write!(Json.to_str("sum=${total.to_str()} fib=${fib(count).to_str()}"))?
     Ok({})
 }
 "#;
-const ILL_TYPED: &str = "main! = |_args| {\n    echo!(1 + \"two\")\n    Ok({})\n}\n";
-const MALFORMED: &str = "main! = |_args| {\n    echo!(\"unterminated\n    Ok({\n";
+const ILL_TYPED: &str = "main! = || {\n    Output.write!(1 + \"two\")?\n    Ok({})\n}\n";
+const MALFORMED: &str = "main! = || {\n    Output.write!(\"unterminated\n    Ok({\n";
+
+fn offline() -> Arc<System1> {
+    system1(None, 1, 1, 1)
+}
+
+async fn run(source: &str, limits: Limits) -> Result<Output, RocError> {
+    interpreter()
+        .run(source, limits, offline(), CancellationToken::new())
+        .await
+}
+
+async fn execute(source: &str, system1: &Arc<System1>) -> Result<serde_json::Value, RocError> {
+    interpreter()
+        .run(
+            source,
+            LIMITS,
+            Arc::clone(system1),
+            CancellationToken::new(),
+        )
+        .await
+        .map(|output| output.result)
+}
+
+fn compile_error(result: Result<Output, RocError>) -> String {
+    match result {
+        Err(RocError::Compile(diagnostics)) => diagnostics,
+        other => panic!("expected a compilation failure, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn writes_hello() {
+    let output = run(HELLO, LIMITS).await.unwrap();
+    assert_eq!(output.result, json!({ "message": "Hello from Roc" }));
+}
+
+#[tokio::test]
+async fn computes_in_roc() {
+    let output = run(COMPUTE, LIMITS).await.unwrap();
+    assert_eq!(output.result, "sum=220 fib=6765");
+    let changed = run(&COMPUTE.replace("count = 20", "count = 21"), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(changed.result, "sum=220 fib=10946");
+}
+
+#[tokio::test]
+async fn rejects_ill_typed_program() {
+    let diagnostics = compile_error(run(ILL_TYPED, LIMITS).await);
+    assert!(diagnostics.contains("type mismatch"), "{diagnostics}");
+    assert!(diagnostics.contains("main.roc:2:"), "{diagnostics}");
+    assert!(!diagnostics.contains('\u{1b}'), "{diagnostics:?}");
+}
+
+#[tokio::test]
+async fn reports_syntax_errors() {
+    let diagnostics = compile_error(run(MALFORMED, LIMITS).await);
+    assert!(diagnostics.contains("unclosed string"), "{diagnostics}");
+    assert!(!diagnostics.contains('\u{1b}'), "{diagnostics:?}");
+}
+
+#[tokio::test]
+async fn reports_runtime_failures() {
+    let failed = "main! = || {\n    Err(Nope(\"bad\"))\n}\n";
+    let result = run(failed, LIMITS).await;
+    assert!(
+        matches!(&result, Err(RocError::Runtime(message)) if message == "Roc program failed: Nope(\"bad\")"),
+        "{result:?}"
+    );
+    let crashed = r#"main! = || {
+    size = match System1.decide!("{}") {
+        Ok(_) => 0
+        Err(_) => 3
+    }
+    crash "boom ${Str.repeat("a", size)}"
+}
+"#;
+    let result = run(crashed, LIMITS).await;
+    assert!(
+        matches!(&result, Err(RocError::Runtime(message)) if message.contains("boom aaa") && message.contains("unreachable")),
+        "{result:?}"
+    );
+    let divided = r#"main! = || {
+    zero = match System1.decide!("{}") {
+        Ok(_) => 1
+        Err(_) => 0
+    }
+    n : I64
+    n = 10
+    Output.write!((n // zero).to_str())?
+    Ok({})
+}
+"#;
+    let result = run(divided, LIMITS).await;
+    assert!(
+        matches!(&result, Err(RocError::Runtime(message)) if message.contains("I64 division by zero")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn bounds_diagnostics() {
+    let source = r#"main! = || {
+    size = match System1.decide!("{}") {
+        Ok(_) => 0
+        Err(_) => 200000
+    }
+    Err(Large(Str.repeat("e", size)))
+}
+"#;
+    let error = run(source, LIMITS).await.unwrap_err();
+    let RocError::Runtime(message) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(message.starts_with("Roc program failed: Large(\"eee"));
+    assert_eq!(message.len(), MAX_DIAGNOSTIC_BYTES);
+    assert!(diagnostic::message(&error).len() <= diagnostic::MAX_BYTES);
+}
+
+#[tokio::test]
+async fn isolates_executions() {
+    let first = run(&HELLO.replace("Hello from Roc", "first"), LIMITS)
+        .await
+        .unwrap();
+    let diagnostics = compile_error(run(ILL_TYPED, LIMITS).await);
+    let second = run(&HELLO.replace("Hello from Roc", "second"), LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(first.result, json!({ "message": "first" }));
+    assert_eq!(second.result, json!({ "message": "second" }));
+    assert!(!diagnostics.contains("first"));
+    assert_eq!(first.memory_bytes, second.memory_bytes);
+}
+
+#[tokio::test]
+async fn recovers_after_failure() {
+    compile_error(run(MALFORMED, LIMITS).await);
+    assert_eq!(
+        run(HELLO, LIMITS).await.unwrap().result,
+        json!({ "message": "Hello from Roc" })
+    );
+}
+
+#[tokio::test]
+async fn rejects_oversized_source() {
+    let source = format!("{HELLO}#{}", "x".repeat(MAX_SOURCE_BYTES));
+    assert!(matches!(
+        run(&source, LIMITS).await,
+        Err(RocError::SourceTooLarge(len)) if len == source.len()
+    ));
+}
+
+#[tokio::test]
+async fn stops_when_fuel_runs_out() {
+    let limits = Limits {
+        fuel: 1_000_000,
+        ..LIMITS
+    };
+    let result = run(HELLO, limits).await;
+    assert!(
+        matches!(result, Err(RocError::FuelExhausted(1_000_000))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn validates_memory_limit_against_module() {
+    let minimum = interpreter().minimum_memory_bytes();
+    assert!(minimum > 200 * BYTES_PER_MIB && minimum <= 256 * BYTES_PER_MIB);
+    interpreter().check(&LIMITS).unwrap();
+    let limits = Limits {
+        memory_bytes: 64 * BYTES_PER_MIB,
+        ..LIMITS
+    };
+    let error = interpreter().check(&limits).unwrap_err();
+    let required = minimum.div_ceil(BYTES_PER_MIB);
+    assert!(
+        error.to_string().contains(&format!(
+            "set execution.memory_limit_mb to {required} or more"
+        )),
+        "{error}"
+    );
+    let result = run(HELLO, limits).await;
+    assert!(
+        matches!(result, Err(RocError::OutOfMemory { limit, .. }) if limit == 64 * BYTES_PER_MIB),
+        "{result:?}"
+    );
+}
+
+const ALLOCATE: &str = r#"main! = || {
+    size = match System1.decide!("{}") {
+        Ok(_) => 0
+        Err(_) => SIZE
+    }
+    Output.write!(Str.count_utf8_bytes(Str.repeat("x", size)).to_str())?
+    Ok({})
+}
+"#;
+
+#[tokio::test]
+async fn reports_guest_memory_exhaustion() {
+    let limits = Limits {
+        memory_bytes: interpreter().minimum_memory_bytes() + 16 * BYTES_PER_MIB,
+        ..LIMITS
+    };
+    let small = run(&ALLOCATE.replace("SIZE", "1048576"), limits)
+        .await
+        .unwrap();
+    assert_eq!(small.result, 1_048_576);
+    let result = run(&ALLOCATE.replace("SIZE", "67108864"), limits).await;
+    assert!(
+        matches!(result, Err(RocError::OutOfMemory { limit, .. }) if limit == limits.memory_bytes),
+        "{result:?}"
+    );
+    assert_eq!(
+        run(HELLO, limits).await.unwrap().result["message"],
+        "Hello from Roc"
+    );
+}
+
+const SPIN_OFFLINE: &str = r#"spin : U64 -> U64
+spin = |n| spin(n + 1)
+
+main! = || {
+    start = match System1.decide!("{}") {
+        Ok(_) => 1
+        Err(_) => 0
+    }
+    Output.write!(spin(start).to_str())?
+    Ok({})
+}
+"#;
+
+async fn on_execution_thread(
+    source: &'static str,
+    limits: Limits,
+    system1: Arc<System1>,
+    cancellation: CancellationToken,
+) -> (Result<Output, RocError>, Duration, Duration) {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let cpu = cpu::thread_cpu_time();
+        let result = runtime.block_on(interpreter().run(source, limits, system1, cancellation));
+        (
+            result,
+            started.elapsed(),
+            cpu::thread_cpu_time().saturating_sub(cpu),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn throttles_cpu_bound_execution() {
+    let limits = Limits {
+        timeout: Duration::from_secs(3),
+        fuel: u64::MAX / 2,
+        ..LIMITS
+    };
+    let (result, wall, cpu) =
+        on_execution_thread(SPIN_OFFLINE, limits, offline(), CancellationToken::new()).await;
+    assert!(matches!(result, Err(RocError::Timeout(_))), "{result:?}");
+    assert!(
+        cpu.as_secs_f64() > 0.5 * wall.as_secs_f64(),
+        "{cpu:?} of {wall:?}"
+    );
+    let throttled = Limits {
+        vcpu_per_execution: Some(0.25),
+        ..limits
+    };
+    let ticker = tokio::spawn(async {
+        let mut late = Duration::ZERO;
+        for _ in 0..100 {
+            let started = Instant::now();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            late = late.max(started.elapsed().saturating_sub(Duration::from_millis(20)));
+        }
+        late
+    });
+    let (result, wall, cpu) =
+        on_execution_thread(SPIN_OFFLINE, throttled, offline(), CancellationToken::new()).await;
+    assert!(matches!(result, Err(RocError::Timeout(_))), "{result:?}");
+    assert!(
+        wall < limits.timeout + Duration::from_millis(200),
+        "{wall:?}"
+    );
+    let share = cpu.as_secs_f64() / wall.as_secs_f64();
+    assert!((0.05..0.35).contains(&share), "{cpu:?} of {wall:?}");
+    assert!(ticker.await.unwrap() < Duration::from_millis(250));
+}
+
+const WAIT: &str = r#"main! = || {
+    json = System1.decide!(Json.to_str({
+        state: { outcome: "noul", label: "slow", value: 0.5, delay_ms: 2000 },
+        questions: { q: { type: "noul", instructions: "Decide." } },
+    }))?
+    Output.write!(Json.to_str(Str.count_utf8_bytes(json)))?
+    Ok({})
+}
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn throttling_ignores_inference_waits_and_honours_cancellation() {
+    let provider = Provider::start().await;
+    let limits = Limits {
+        vcpu_per_execution: Some(0.5),
+        ..LIMITS
+    };
+    let (result, wall, cpu) = on_execution_thread(
+        WAIT,
+        limits,
+        provider.system1(1, 8, 1 << 20),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(cpu < Duration::from_millis(1500), "{cpu:?}");
+    let unthrottled_wall = Duration::from_millis(2000) + cpu;
+    assert!(
+        wall < unthrottled_wall + cpu + Duration::from_millis(500),
+        "{wall:?} with {cpu:?} CPU"
+    );
+    let throttled = Limits {
+        vcpu_per_execution: Some(0.1),
+        fuel: u64::MAX / 2,
+        ..LIMITS
+    };
+    let cancellation = CancellationToken::new();
+    let run = tokio::spawn(on_execution_thread(
+        SPIN_OFFLINE,
+        throttled,
+        offline(),
+        cancellation.clone(),
+    ));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancelled = Instant::now();
+    cancellation.cancel();
+    let (result, _, _) = run.await.unwrap();
+    assert!(matches!(result, Err(RocError::Cancelled)), "{result:?}");
+    assert!(cancelled.elapsed() < Duration::from_millis(500));
+}
 
 const PRELUDE: &str = r#"ask : Str, Str, Dec, U64 -> Str
 ask = |outcome, label, value, delay_ms| {
@@ -151,325 +488,6 @@ const ROUND_TRIP: &str = r#"main! = || {
 
 fn program(body: &str) -> String {
     format!("{PRELUDE}{body}")
-}
-
-fn artifact(variable: &str) -> Vec<u8> {
-    let path = std::env::var_os(variable).unwrap_or_else(|| {
-        panic!("{variable} must point to a Roc interpreter; run inside `nix develop`")
-    });
-    std::fs::read(&path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
-}
-
-fn echo() -> &'static Interpreter {
-    static INTERPRETER: OnceLock<Interpreter> = OnceLock::new();
-    INTERPRETER.get_or_init(|| Interpreter::new(engine(), &artifact("ROC_ECHO_WASM")).unwrap())
-}
-
-fn interpreter() -> &'static Interpreter {
-    static INTERPRETER: OnceLock<Interpreter> = OnceLock::new();
-    INTERPRETER.get_or_init(|| Interpreter::new(engine(), &artifact("ROC_SYSTEM1_WASM")).unwrap())
-}
-
-fn system1(
-    client: Option<decisions::Client>,
-    concurrency: usize,
-    calls: u32,
-    input_bytes: usize,
-) -> Arc<System1> {
-    Arc::new(System1::new(
-        client,
-        concurrency,
-        NonZeroU32::new(calls).unwrap(),
-        NonZeroUsize::new(input_bytes).unwrap(),
-    ))
-}
-
-fn offline() -> Arc<System1> {
-    system1(None, 1, 1, 1)
-}
-
-async fn run_echo(source: &str, limits: Limits) -> Result<Output, RocError> {
-    echo()
-        .run(source, limits, offline(), CancellationToken::new())
-        .await
-}
-
-async fn execute(source: &str, system1: &Arc<System1>) -> Result<serde_json::Value, RocError> {
-    interpreter()
-        .run(
-            source,
-            LIMITS,
-            Arc::clone(system1),
-            CancellationToken::new(),
-        )
-        .await?
-        .into_result()
-}
-
-fn failure(result: Result<Output, RocError>) -> (u8, String, String) {
-    match result {
-        Err(RocError::Failed {
-            exit_code,
-            stdout,
-            diagnostics,
-        }) => (exit_code, stdout, diagnostics),
-        other => panic!("expected a Roc failure, got {other:?}"),
-    }
-}
-
-#[derive(Default)]
-struct Fixture {
-    received: AtomicUsize,
-    active: AtomicUsize,
-    peak: AtomicUsize,
-    dropped: AtomicUsize,
-    finished: Mutex<Vec<String>>,
-    timeline: Mutex<Vec<Instant>>,
-}
-
-struct Provider {
-    fixture: Arc<Fixture>,
-    url: Url,
-    server: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Provider {
-    fn drop(&mut self) {
-        self.server.abort();
-    }
-}
-
-impl Provider {
-    async fn start() -> Self {
-        let fixture = Arc::new(Fixture::default());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-        let router = axum::Router::new()
-            .route("/", axum::routing::post(respond))
-            .with_state(Arc::clone(&fixture));
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
-        });
-        Self {
-            fixture,
-            url,
-            server,
-        }
-    }
-
-    fn client(&self) -> decisions::Client {
-        decisions::Client::local(self.url.clone(), Duration::from_secs(10))
-    }
-
-    fn system1(&self, concurrency: usize, calls: u32, input_bytes: usize) -> Arc<System1> {
-        system1(Some(self.client()), concurrency, calls, input_bytes)
-    }
-
-    fn received(&self) -> usize {
-        self.fixture.received.load(Ordering::SeqCst)
-    }
-
-    fn peak(&self) -> usize {
-        self.fixture.peak.load(Ordering::SeqCst)
-    }
-
-    fn finished(&self) -> Vec<String> {
-        self.fixture.finished.lock().unwrap().clone()
-    }
-
-    fn busy(&self) -> Duration {
-        let timeline = self.fixture.timeline.lock().unwrap();
-        timeline
-            .iter()
-            .max()
-            .unwrap()
-            .duration_since(*timeline.iter().min().unwrap())
-    }
-
-    async fn wait_for(&self, condition: impl Fn(&Fixture) -> bool) {
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while !condition(&self.fixture) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("provider fixture condition was not reached");
-    }
-}
-
-struct InFlight<'a> {
-    fixture: &'a Fixture,
-    completed: bool,
-}
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        self.fixture.active.fetch_sub(1, Ordering::SeqCst);
-        if !self.completed {
-            self.fixture.dropped.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-async fn respond(State(fixture): State<Arc<Fixture>>, body: Bytes) -> axum::response::Response {
-    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    fixture.received.fetch_add(1, Ordering::SeqCst);
-    fixture.timeline.lock().unwrap().push(Instant::now());
-    let active = fixture.active.fetch_add(1, Ordering::SeqCst) + 1;
-    fixture.peak.fetch_max(active, Ordering::SeqCst);
-    let mut in_flight = InFlight {
-        fixture: &fixture,
-        completed: false,
-    };
-    let state = &request["state"];
-    let outcome = state["outcome"].as_str().unwrap_or("noul");
-    let label = state["label"].as_str().unwrap_or_default().to_owned();
-    let delay = state["delay_ms"].as_f64().unwrap_or_default();
-    tokio::time::sleep(Duration::from_secs_f64(delay / 1000.0)).await;
-    let answer = match outcome {
-        "hang" => std::future::pending().await,
-        "fail" => {
-            in_flight.completed = true;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-        "refusal" => json!({ "type": "refusal" }),
-        _ => json!({ "type": "noul", "noul": state["value"].as_f64().unwrap_or(0.5) }),
-    };
-    let id = match outcome {
-        "large" => "x".repeat(label.parse().unwrap()),
-        _ => label.clone(),
-    };
-    let answers: serde_json::Map<_, _> = request["questions"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(|name| (name.clone(), answer.clone()))
-        .collect();
-    in_flight.completed = true;
-    fixture.finished.lock().unwrap().push(label);
-    fixture.timeline.lock().unwrap().push(Instant::now());
-    json!({
-        "id": id,
-        "model": "fixture",
-        "provider": null,
-        "answers": answers,
-        "usage": { "input_tokens": 1, "output_tokens": 1 },
-    })
-    .to_string()
-    .into_response()
-}
-
-#[tokio::test]
-async fn prints_hello() {
-    let output = run_echo(HELLO, LIMITS).await.unwrap();
-    assert_eq!(output.stdout, "Hello from Roc");
-    assert_eq!(output.diagnostics, "");
-}
-
-#[tokio::test]
-async fn computes_in_roc() {
-    let output = run_echo(COMPUTE, LIMITS).await.unwrap();
-    assert_eq!(output.stdout, "sum=220 fib=6765");
-    let changed = run_echo(&COMPUTE.replace("count = 20", "count = 21"), LIMITS)
-        .await
-        .unwrap();
-    assert_eq!(changed.stdout, "sum=220 fib=10946");
-}
-
-#[tokio::test]
-async fn rejects_ill_typed_program() {
-    let (exit_code, stdout, diagnostics) = failure(run_echo(ILL_TYPED, LIMITS).await);
-    assert_eq!(exit_code, COMPILATION_FAILED);
-    assert_eq!(stdout, "");
-    assert!(
-        diagnostics.contains("TYPE MISMATCH") || diagnostics.contains("type mismatch"),
-        "{diagnostics}"
-    );
-}
-
-#[tokio::test]
-async fn reports_syntax_errors() {
-    let (exit_code, stdout, diagnostics) = failure(run_echo(MALFORMED, LIMITS).await);
-    assert_eq!(exit_code, COMPILATION_FAILED);
-    assert_eq!(stdout, "");
-    assert!(diagnostics.contains("unclosed string"), "{diagnostics}");
-}
-
-#[tokio::test]
-async fn isolates_echo_executions() {
-    let first = run_echo(&HELLO.replace("Hello from Roc", "first"), LIMITS)
-        .await
-        .unwrap();
-    let (_, _, diagnostics) = failure(run_echo(ILL_TYPED, LIMITS).await);
-    let second = run_echo(&HELLO.replace("Hello from Roc", "second"), LIMITS)
-        .await
-        .unwrap();
-    assert_eq!(first.stdout, "first");
-    assert_eq!(second.stdout, "second");
-    assert_eq!(second.diagnostics, "");
-    assert!(!diagnostics.contains("first"));
-    assert_eq!(first.final_memory_bytes, second.final_memory_bytes);
-}
-
-#[tokio::test]
-async fn recovers_after_failure() {
-    failure(run_echo(MALFORMED, LIMITS).await);
-    assert_eq!(
-        run_echo(HELLO, LIMITS).await.unwrap().stdout,
-        "Hello from Roc"
-    );
-}
-
-#[tokio::test]
-async fn rejects_oversized_source() {
-    let source = format!("{HELLO}#{}", "x".repeat(MAX_SOURCE_BYTES));
-    assert!(matches!(
-        run_echo(&source, LIMITS).await,
-        Err(RocError::SourceTooLarge(len)) if len == source.len()
-    ));
-}
-
-#[tokio::test]
-async fn rejects_excess_output() {
-    let limits = Limits {
-        stdout_bytes: 8,
-        ..LIMITS
-    };
-    let result = run_echo(HELLO, limits).await;
-    assert!(
-        matches!(
-            result,
-            Err(RocError::OutputLimit {
-                stream: "stdout",
-                limit: 8
-            })
-        ),
-        "{result:?}"
-    );
-}
-
-#[tokio::test]
-async fn stops_when_fuel_runs_out() {
-    let limits = Limits {
-        fuel: 1_000_000,
-        ..LIMITS
-    };
-    let result = run_echo(HELLO, limits).await;
-    assert!(matches!(result, Err(RocError::FuelExhausted)), "{result:?}");
-}
-
-#[tokio::test]
-async fn memory_limit_prevents_instantiation() {
-    let limits = Limits {
-        memory_bytes: 128 * 1024 * 1024,
-        ..LIMITS
-    };
-    let result = run_echo(HELLO, limits).await;
-    assert!(
-        matches!(result, Err(RocError::Instantiate(_))),
-        "{result:?}"
-    );
 }
 
 #[tokio::test]
@@ -820,7 +838,10 @@ async fn interrupts_nonterminating_evaluation() {
     let result = interpreter()
         .run(&program(SPIN), limits, shared, CancellationToken::new())
         .await;
-    assert!(matches!(result, Err(RocError::FuelExhausted)), "{result:?}");
+    assert!(
+        matches!(result, Err(RocError::FuelExhausted(_))),
+        "{result:?}"
+    );
     assert_eq!(provider.received(), 3);
 }
 
@@ -857,9 +878,9 @@ async fn repeats_hosted_calls_without_growing_memory() {
     };
     let few = run(10).await;
     let many = run(1000).await;
-    assert_eq!(few.result, Some(json!(10)));
-    assert_eq!(many.result, Some(json!(1000)));
-    assert_eq!(few.final_memory_bytes, many.final_memory_bytes);
+    assert_eq!(few.result, json!(10));
+    assert_eq!(many.result, json!(1000));
+    assert_eq!(few.memory_bytes, many.memory_bytes);
 }
 
 const LARGE: &str = r#"main! = || {
@@ -914,14 +935,14 @@ async fn reports_guest_allocation_failure() {
         .await
         .unwrap();
     let limits = Limits {
-        memory_bytes: baseline.final_memory_bytes + 512 * 1024,
+        memory_bytes: baseline.memory_bytes + 512 * 1024,
         ..LIMITS
     };
     let result = interpreter()
         .run(&source, limits, shared, CancellationToken::new())
         .await;
     assert!(
-        matches!(&result, Err(RocError::Trap { diagnostics, .. }) if diagnostics.contains("cannot allocate")),
+        matches!(&result, Err(RocError::OutOfMemory { diagnostics, .. }) if diagnostics.contains("cannot allocate")),
         "{result:?}"
     );
 }
@@ -953,10 +974,15 @@ async fn validates_final_output() {
         result,
         json!({ "rejected": "not json", "oversized": "too large", "text": "ünïcödé" })
     );
-    let missing = "main! = || {\n    _ = Output.write!(\"nope\")\n    Ok({})\n}\n";
+    let missing = "main! = || {\n    Ok({})\n}\n";
     assert!(matches!(
         execute(missing, &offline()).await,
         Err(RocError::MissingOutput)
+    ));
+    let discarded = "main! = || {\n    _ = Output.write!(\"nope\")\n    Ok({})\n}\n";
+    assert!(matches!(
+        execute(discarded, &offline()).await,
+        Err(RocError::OutputNotJson)
     ));
     let twice =
         "main! = || {\n    Output.write!(\"1\")?\n    Output.write!(\"2\")?\n    Ok({})\n}\n";
@@ -965,14 +991,25 @@ async fn validates_final_output() {
         Err(RocError::MultipleOutputs)
     ));
     let failing = "main! = || {\n    Output.write!(\"[\")?\n    Ok({})\n}\n";
-    let (exit_code, _, diagnostics) = failure(
-        interpreter()
-            .run(failing, LIMITS, offline(), CancellationToken::new())
-            .await,
-    );
-    assert_eq!(exit_code, 1);
-    assert!(diagnostics.contains("OutputNotJson"), "{diagnostics}");
+    assert!(matches!(
+        execute(failing, &offline()).await,
+        Err(RocError::OutputNotJson)
+    ));
+    assert!(matches!(
+        execute(OVERSIZED_OUTPUT, &offline()).await,
+        Err(RocError::OutputTooLarge)
+    ));
 }
+
+const OVERSIZED_OUTPUT: &str = r#"main! = || {
+    size = match System1.decide!("{}") {
+        Ok(_) => 0
+        Err(_) => 1048575
+    }
+    Output.write!("\"${Str.repeat("x", size)}\"")?
+    Ok({})
+}
+"#;
 
 #[tokio::test]
 async fn isolates_system1_executions() {
@@ -1175,7 +1212,7 @@ fn synthetic(data: &str, body: &str) -> Interpreter {
   (func (export "allocateBuffer") (param i32) (result i32) (i32.const 65536))
   (func (export "compileAndRun") (param i32 i32) (result i32) {body}))"#
     );
-    Interpreter::new(engine(), wat.as_bytes()).unwrap()
+    Interpreter::new(&engine().unwrap(), wat.as_bytes()).unwrap()
 }
 
 async fn run_synthetic(data: &str, body: &str) -> Result<Output, RocError> {
@@ -1260,10 +1297,7 @@ async fn rejects_malformed_abi_use() {
 async fn consumes_responses_exactly_once() {
     let body = "(drop (call $request (i32.const 0) (i32.const 4))) (call $response (i32.const 64) (i32.const 4)) (drop) (drop (call $request (i32.const 0) (i32.const 4))) (drop (call $response (i32.const 64) (i32.const 4))) (i32.load (i32.const 64))";
     let output = run_synthetic(r"\00\00\00\00", body).await;
-    assert!(
-        matches!(output, Ok(Output { result: None, .. })),
-        "{output:?}"
-    );
+    assert!(matches!(output, Err(RocError::MissingOutput)), "{output:?}");
 }
 
 #[tokio::test]
@@ -1282,12 +1316,12 @@ async fn validates_output_abi() {
         (
             "{x",
             "(call $output (i32.const 0) (i32.const 2))",
-            |result| matches!(result, Err(RocError::Failed { exit_code: 1, .. })),
+            |result| matches!(result, Err(RocError::OutputNotJson)),
         ),
         (
             "{}",
-            "(call $output (i32.const 0) (i32.const 1048577))",
-            |result| matches!(result, Err(RocError::Failed { exit_code: 2, .. })),
+            "(drop (call $output (i32.const 0) (i32.const 1048577))) (i32.const 1)",
+            |result| matches!(result, Err(RocError::OutputTooLarge)),
         ),
     ];
     for (data, body, expected) in cases {
@@ -1300,7 +1334,7 @@ async fn validates_output_abi() {
     )
     .await
     .unwrap();
-    assert_eq!(accepted.into_result().unwrap(), json!({ "ok": true }));
+    assert_eq!(accepted.result, json!({ "ok": true }));
 }
 
 #[tokio::test]
@@ -1319,12 +1353,9 @@ async fn recovers_after_abi_failure() {
 #[tokio::test]
 #[ignore = "measurement; run with --ignored --nocapture"]
 async fn measurements() {
-    let wasm = artifact("ROC_SYSTEM1_WASM");
     let started = Instant::now();
-    let module = Module::new(engine(), &wasm).unwrap();
+    let interpreter = Interpreter::load().unwrap();
     let compile = started.elapsed();
-    drop(module);
-    let interpreter = Interpreter::new(engine(), &wasm).unwrap();
     let mut store = interpreter
         .store(
             LIMITS,
@@ -1338,52 +1369,69 @@ async fn measurements() {
     let init: TypedFunc<(), ()> = instance.get_typed_func(&mut store, "init").unwrap();
     init.call_async(&mut store, ()).await.unwrap();
     let instantiate = started.elapsed();
-    let time = async |source: &str, system1: Arc<System1>| {
+    drop(store);
+    let time = async |source: &str, limits: Limits, system1: Arc<System1>| {
         let started = Instant::now();
         let output = interpreter
-            .run(source, LIMITS, system1, CancellationToken::new())
-            .await
-            .unwrap();
+            .run(source, limits, system1, CancellationToken::new())
+            .await;
         (started.elapsed(), output)
     };
-    let pure = "main! = || {\n    Output.write!(\"{}\")?\n    Ok({})\n}\n";
-    let (pure_cold, _) = time(pure, offline()).await;
-    let (pure_warm, pure_output) = time(pure, offline()).await;
+    let (pure_cold, _) = time(HELLO, LIMITS, offline()).await;
+    let (pure_warm, pure) = time(HELLO, LIMITS, offline()).await;
+    let pure = pure.unwrap();
     let one = program(&REPEATED.replace("COUNT", "1"));
     let thousand = program(&REPEATED.replace("COUNT", "1001"));
-    let (one_call, one_output) = time(&one, offline()).await;
-    let (many_calls, many_output) = time(&thousand, offline()).await;
+    let (one_call, one_output) = time(&one, LIMITS, offline()).await;
+    let (many_calls, many_output) = time(&thousand, LIMITS, offline()).await;
+    let (one_output, many_output) = (one_output.unwrap(), many_output.unwrap());
+    let fuel = 200_000_000_000;
+    let spin = Limits {
+        fuel,
+        timeout: Duration::from_secs(120),
+        ..LIMITS
+    };
+    let (exhausted, result) = time(SPIN_OFFLINE, spin, offline()).await;
+    assert!(
+        matches!(result, Err(RocError::FuelExhausted(_))),
+        "{result:?}"
+    );
     let provider = Provider::start().await;
-    let (sequential, _) = time(&program(SEQUENTIAL), provider.system1(8, 8, 1 << 20)).await;
-    let (concurrent, _) = time(&program(CONCURRENT), provider.system1(8, 8, 1 << 20)).await;
-    let mut repeated = Vec::new();
-    for _ in 0..5 {
-        repeated.push(
-            time(&program(SINGLE), provider.system1(8, 8, 1 << 20))
-                .await
-                .0,
-        );
-    }
-    eprintln!("custom artifact: {} bytes", wasm.len());
-    eprintln!("module compilation (cold): {compile:?}");
-    eprintln!("instantiation + init: {instantiate:?}");
+    let (sequential, _) = time(
+        &program(SEQUENTIAL),
+        LIMITS,
+        provider.system1(8, 8, 1 << 20),
+    )
+    .await;
+    let (concurrent, _) = time(
+        &program(CONCURRENT),
+        LIMITS,
+        provider.system1(8, 8, 1 << 20),
+    )
+    .await;
+    eprintln!("embedded interpreter: {} bytes", INTERPRETER.len());
+    eprintln!("module compilation: {compile:?}");
+    eprintln!("fresh store + instance + init: {instantiate:?}");
     eprintln!(
         "trivial program: first {pure_cold:?}, repeated {pure_warm:?}, fuel {}",
-        pure_output.fuel_consumed
+        pure.fuel_consumed
     );
     eprintln!(
-        "hosted round trip without inference: {:?} per call ({one_call:?} for 1, {many_calls:?} for 1001), fuel {} per call",
-        (many_calls.saturating_sub(one_call)) / 1000,
+        "hosted round trip without inference: {:?} and {} fuel per call",
+        many_calls.saturating_sub(one_call) / 1000,
         (many_output.fuel_consumed - one_output.fuel_consumed) / 1000
+    );
+    eprintln!(
+        "fuel rate: {fuel} fuel exhausted after {exhausted:?} ({} M/s)",
+        fuel / u64::try_from(exhausted.as_millis()).unwrap() / 1000
     );
     eprintln!(
         "provider fixture delays 400+100+300+200 ms: sequential {sequential:?}, concurrent {concurrent:?}"
     );
-    eprintln!("repeated single-decision executions: {repeated:?}");
     eprintln!(
-        "guest linear memory: initial {} bytes, after 1 hosted call {} bytes, after 1001 hosted calls {} bytes",
-        one_output.initial_memory_bytes,
-        one_output.final_memory_bytes,
-        many_output.final_memory_bytes
+        "guest linear memory: minimum {} bytes, after 1 hosted call {} bytes, after 1001 hosted calls {} bytes",
+        interpreter.minimum_memory_bytes(),
+        one_output.memory_bytes,
+        many_output.memory_bytes
     );
 }

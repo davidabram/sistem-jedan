@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -32,15 +31,13 @@ pub(super) struct Inference<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum DecideError {
-    #[error("system1.decide() is unavailable because no [provider] is configured")]
+    #[error("System1 decisions are unavailable because no [provider] is configured")]
     ProviderNotConfigured,
-    #[error("system1.decide() may be called at most {0} times per execution")]
+    #[error("an execution may make at most {0} System1 decisions")]
     CallLimitExceeded(NonZeroU32),
-    #[error("decision input is not JSON-serializable: {0}")]
-    Unserializable(String),
-    #[error("serialized decision input exceeds the {MAX_DECISION_INPUT_BYTES} byte limit")]
+    #[error("decision request exceeds the {MAX_DECISION_INPUT_BYTES} byte limit")]
     InputTooLarge,
-    #[error("system1.decide() may admit at most {0} bytes of serialized input per execution")]
+    #[error("an execution may submit at most {0} bytes of decision requests")]
     InputBudgetExceeded(NonZeroUsize),
     #[error("invalid decision input: {0}")]
     InvalidInput(#[from] RequestError),
@@ -58,9 +55,7 @@ impl DecideError {
             Self::ProviderNotConfigured => PROVIDER_NOT_CONFIGURED_KIND,
             Self::CallLimitExceeded(_) => CALL_LIMIT_KIND,
             Self::InputBudgetExceeded(_) => INPUT_BUDGET_KIND,
-            Self::Unserializable(_) | Self::InputTooLarge | Self::InvalidInput(_) => {
-                INVALID_INPUT_KIND
-            }
+            Self::InputTooLarge | Self::InvalidInput(_) => INVALID_INPUT_KIND,
             Self::Decisions(error) => error.kind(),
             Self::Encode(_) => "encode",
             Self::LimiterClosed => decisions::TRANSPORT_KIND,
@@ -92,7 +87,11 @@ impl System1 {
         }
     }
 
-    pub(super) fn preflight(&self, budget: Budget) -> Result<(), DecideError> {
+    pub(super) fn admit(
+        &self,
+        budget: &mut Budget,
+        json: &[u8],
+    ) -> Result<ValidatedRequest, DecideError> {
         if self.client.is_none() {
             return Err(DecideError::ProviderNotConfigured);
         }
@@ -102,36 +101,15 @@ impl System1 {
         if budget.input_bytes == 0 {
             return Err(DecideError::InputBudgetExceeded(self.max_input_bytes));
         }
-        Ok(())
-    }
-
-    pub(super) fn admit(
-        &self,
-        budget: &Cell<Budget>,
-        json: &[u8],
-    ) -> Result<ValidatedRequest, DecideError> {
         if json.len() > MAX_DECISION_INPUT_BYTES {
             return Err(DecideError::InputTooLarge);
         }
-        let current = budget.get();
-        if current.calls == 0 {
-            return Err(DecideError::CallLimitExceeded(self.max_calls));
-        }
-        let input_bytes = current
+        budget.input_bytes = budget
             .input_bytes
             .checked_sub(json.len())
             .ok_or(DecideError::InputBudgetExceeded(self.max_input_bytes))?;
-        budget.set(Budget {
-            input_bytes,
-            ..current
-        });
         let request = ValidatedRequest::from_json(json)?;
-        let current = budget.get();
-        let calls = current
-            .calls
-            .checked_sub(1)
-            .ok_or(DecideError::CallLimitExceeded(self.max_calls))?;
-        budget.set(Budget { calls, ..current });
+        budget.calls -= 1;
         Ok(request)
     }
 
@@ -173,6 +151,7 @@ mod tests {
 
     const VALID: &[u8] = br#"{"state":"s","questions":{"q":{"type":"noul","instructions":"i"}}}"#;
     const INVALID: &[u8] = br#"{"state":"s","questions":{}}"#;
+    static OVERSIZED: [u8; MAX_DECISION_INPUT_BYTES + 1] = [b' '; MAX_DECISION_INPUT_BYTES + 1];
 
     fn system1(client: Option<decisions::Client>, calls: u32, input_bytes: usize) -> System1 {
         System1::new(
@@ -203,23 +182,27 @@ mod tests {
         decisions::Client::new(file.provider, Duration::from_secs(5)).unwrap()
     }
 
-    fn remaining(budget: &Cell<Budget>) -> (u32, usize) {
-        (budget.get().calls, budget.get().input_bytes)
+    fn offline() -> decisions::Client {
+        client("https://127.0.0.1:1/")
+    }
+
+    fn remaining(budget: &Budget) -> (u32, usize) {
+        (budget.calls, budget.input_bytes)
     }
 
     #[test]
     fn valid_request_consumes_input_bytes_and_call() {
-        let system1 = system1(None, 2, 1000);
-        let budget = Cell::new(system1.budget());
-        system1.admit(&budget, VALID).unwrap();
+        let system1 = system1(Some(offline()), 2, 1000);
+        let mut budget = system1.budget();
+        system1.admit(&mut budget, VALID).unwrap();
         assert_eq!(remaining(&budget), (1, 1000 - VALID.len()));
     }
 
     #[test]
     fn invalid_request_consumes_input_bytes_only() {
-        let system1 = system1(None, 2, 1000);
-        let budget = Cell::new(system1.budget());
-        let error = system1.admit(&budget, INVALID).err().unwrap();
+        let system1 = system1(Some(offline()), 2, 1000);
+        let mut budget = system1.budget();
+        let error = system1.admit(&mut budget, INVALID).err().unwrap();
         assert_eq!(error.kind(), INVALID_INPUT_KIND);
         assert!(matches!(error, DecideError::InvalidInput(_)));
         assert_eq!(remaining(&budget), (2, 1000 - INVALID.len()));
@@ -227,82 +210,59 @@ mod tests {
 
     #[test]
     fn oversized_request_consumes_nothing() {
-        let system1 = system1(None, 2, 2 * MAX_DECISION_INPUT_BYTES);
-        let budget = Cell::new(system1.budget());
+        let system1 = system1(Some(offline()), 2, 2 * MAX_DECISION_INPUT_BYTES);
+        let mut budget = system1.budget();
         let json = vec![b' '; MAX_DECISION_INPUT_BYTES + 1];
-        let error = system1.admit(&budget, &json).err().unwrap();
+        let error = system1.admit(&mut budget, &json).err().unwrap();
         assert!(matches!(error, DecideError::InputTooLarge));
         assert_eq!(remaining(&budget), (2, 2 * MAX_DECISION_INPUT_BYTES));
-        let system1 = self::system1(None, 2, VALID.len() - 1);
-        let budget = Cell::new(system1.budget());
-        let error = system1.admit(&budget, VALID).err().unwrap();
+        let system1 = self::system1(Some(offline()), 2, VALID.len() - 1);
+        let mut budget = system1.budget();
+        let error = system1.admit(&mut budget, VALID).err().unwrap();
         assert!(matches!(error, DecideError::InputBudgetExceeded(_)));
         assert_eq!(remaining(&budget), (2, VALID.len() - 1));
     }
 
     #[test]
     fn exhausted_budgets_reject_requests() {
-        let system1 = system1(Some(client("https://127.0.0.1:1/")), 1, 1000);
-        let budget = Cell::new(system1.budget());
-        system1.admit(&budget, VALID).unwrap();
+        let system1 = system1(Some(offline()), 1, 1000);
+        let mut budget = system1.budget();
+        system1.admit(&mut budget, VALID).unwrap();
         assert!(matches!(
-            system1.preflight(budget.get()),
+            system1.admit(&mut budget, VALID),
             Err(DecideError::CallLimitExceeded(_))
         ));
         assert!(matches!(
-            system1.admit(&budget, VALID),
+            system1.admit(&mut budget, &OVERSIZED),
             Err(DecideError::CallLimitExceeded(_))
         ));
         assert_eq!(remaining(&budget), (0, 1000 - VALID.len()));
-        let system1 = self::system1(Some(client("https://127.0.0.1:1/")), 5, INVALID.len());
-        let budget = Cell::new(system1.budget());
-        assert!(system1.admit(&budget, INVALID).is_err());
+        let system1 = self::system1(Some(offline()), 5, INVALID.len());
+        let mut budget = system1.budget();
+        assert!(system1.admit(&mut budget, INVALID).is_err());
         assert!(matches!(
-            system1.preflight(budget.get()),
+            system1.admit(&mut budget, INVALID),
             Err(DecideError::InputBudgetExceeded(_))
         ));
         assert!(matches!(
-            system1.admit(&budget, INVALID),
+            system1.admit(&mut budget, &OVERSIZED),
             Err(DecideError::InputBudgetExceeded(_))
         ));
         assert_eq!(remaining(&budget), (5, 0));
     }
 
     #[test]
-    fn stale_preflight_cannot_bypass_budgets() {
-        let system1 = system1(Some(client("https://127.0.0.1:1/")), 1, 1000);
-        let budget = Cell::new(system1.budget());
-        system1.preflight(budget.get()).unwrap();
-        system1.preflight(budget.get()).unwrap();
-        system1.admit(&budget, VALID).unwrap();
-        assert!(matches!(
-            system1.admit(&budget, VALID),
-            Err(DecideError::CallLimitExceeded(_))
-        ));
-        let system1 = self::system1(Some(client("https://127.0.0.1:1/")), 5, VALID.len() + 1);
-        let budget = Cell::new(system1.budget());
-        system1.preflight(budget.get()).unwrap();
-        system1.preflight(budget.get()).unwrap();
-        system1.admit(&budget, VALID).unwrap();
-        assert!(matches!(
-            system1.admit(&budget, VALID),
-            Err(DecideError::InputBudgetExceeded(_))
-        ));
-        assert_eq!(remaining(&budget), (4, 1));
-    }
-
-    #[test]
     fn missing_provider_takes_precedence() {
         let system1 = system1(None, 1, VALID.len());
-        let budget = Cell::new(system1.budget());
-        let error = system1.preflight(budget.get()).err().unwrap();
+        let mut budget = system1.budget();
+        let error = system1.admit(&mut budget, VALID).err().unwrap();
         assert!(matches!(error, DecideError::ProviderNotConfigured));
         assert_eq!(error.kind(), PROVIDER_NOT_CONFIGURED_KIND);
-        system1.admit(&budget, VALID).unwrap();
         assert!(matches!(
-            system1.preflight(budget.get()),
+            system1.admit(&mut budget, &OVERSIZED),
             Err(DecideError::ProviderNotConfigured)
         ));
+        assert_eq!(remaining(&budget), (1, VALID.len()));
     }
 
     #[tokio::test]
@@ -316,13 +276,13 @@ mod tests {
 
     #[test]
     fn executions_receive_independent_budgets() {
-        let system1 = system1(None, 1, 1000);
-        let first = Cell::new(system1.budget());
-        system1.admit(&first, VALID).unwrap();
-        assert!(system1.admit(&first, VALID).is_err());
-        let second = Cell::new(system1.budget());
+        let system1 = system1(Some(offline()), 1, 1000);
+        let mut first = system1.budget();
+        system1.admit(&mut first, VALID).unwrap();
+        assert!(system1.admit(&mut first, VALID).is_err());
+        let mut second = system1.budget();
         assert_eq!(remaining(&second), (1, 1000));
-        system1.admit(&second, VALID).unwrap();
+        system1.admit(&mut second, VALID).unwrap();
     }
 
     #[tokio::test]

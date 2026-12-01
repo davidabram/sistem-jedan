@@ -1,27 +1,44 @@
-use std::cell::Cell;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::task::ready;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{
-    Caller, Config, Engine, ExternType, FuncType, InstancePre, Linker, Memory, Module, Store,
-    StoreLimits, StoreLimitsBuilder, Trap, TypedFunc, ValType,
+    Caller, Config, Engine, ExternType, FuncType, InstancePre, Linker, Memory, Module,
+    ResourceLimiter, Store, Trap, TypedFunc, ValType,
 };
 
+use crate::config::BYTES_PER_MIB;
+use crate::cpu::Throttle;
 use crate::decisions::ValidatedRequest;
 use crate::diagnostic;
-use crate::js::MAX_EXECUTE_RESULT_BYTES;
 use crate::system1::{Budget, DecideError, System1};
 
+const INTERPRETER: &[u8] = include_bytes!(env!(
+    "ROC_SYSTEM1_WASM",
+    "ROC_SYSTEM1_WASM must name the Nix-built roc-system1.wasm; build with `nix build` or inside `nix develop`"
+));
+
 pub(super) const MAX_SOURCE_BYTES: usize = 64 * 1024;
-const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const MAX_BATCH_REQUESTS: usize = 256;
+pub(super) const MAX_OUTPUT_BYTES: usize = BYTES_PER_MIB;
+pub(super) const MAX_RESPONSE_BYTES: usize = 16 * BYTES_PER_MIB;
+pub(super) const MAX_BATCH_REQUESTS: usize = 256;
+pub(super) const FUEL_PER_SECOND: u64 = 30_000_000_000;
+pub(super) const TIMEOUT_KIND: &str = "timeout";
+pub(super) const OUT_OF_MEMORY_KIND: &str = "out_of_memory";
+pub(super) const ENGINE_KIND: &str = "engine";
+const MAX_REQUEST_BYTES: usize = 16 * BYTES_PER_MIB;
+const MAX_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 const YIELD_FUEL: u64 = 1_000_000;
 const OUTPUT_ACCEPTED: u32 = 0;
 const OUTPUT_NOT_JSON: u32 = 1;
 const OUTPUT_TOO_LARGE: u32 = 2;
+const MAIN_FAILED: u32 = 1;
+const RUNTIME_ERROR: u32 = 253;
+const ARENA_EXHAUSTED: u32 = 254;
+const COMPILATION_FAILED: u32 = 255;
 const DECISION_FAILED: u8 = 0;
 const DECISION_SUCCEEDED: u8 = 1;
 const FRAME_HEADER_BYTES: usize = 4;
@@ -32,9 +49,7 @@ enum Signature {
     Call,
 }
 
-const IMPORTS: [(&str, Signature); 6] = [
-    ("js_echo", Signature::Write),
-    ("js_stderr", Signature::Write),
+const IMPORTS: [(&str, Signature); 4] = [
     ("diagnostic_write", Signature::Write),
     ("output_write", Signature::Call),
     ("system1_request", Signature::Call),
@@ -45,6 +60,50 @@ const IMPORTS: [(&str, Signature); 6] = [
 pub(super) enum RocError {
     #[error("Roc source is {0} bytes, more than the {MAX_SOURCE_BYTES} byte limit")]
     SourceTooLarge(usize),
+    #[error("Roc compilation failed:\n{0}")]
+    Compile(String),
+    #[error("{0}")]
+    Runtime(String),
+    #[error("the Roc program exceeded the {} MiB memory limit{}", .limit / BYTES_PER_MIB, details(.diagnostics))]
+    OutOfMemory { limit: usize, diagnostics: String },
+    #[error("the Roc compiler exhausted its fixed working memory; split or simplify the program")]
+    ArenaExhausted,
+    #[error("the Roc program used all {0} units of fuel")]
+    FuelExhausted(u64),
+    #[error("execution exceeded the {}ms deadline", .0.as_millis())]
+    Timeout(Duration),
+    #[error("execution cancelled")]
+    Cancelled,
+    #[error("no final output; call Output.write! with a JSON string exactly once")]
+    MissingOutput,
+    #[error("Output.write! rejected the final output because it is not valid JSON")]
+    OutputNotJson,
+    #[error("Output.write! accepted a final result more than once")]
+    MultipleOutputs,
+    #[error(
+        "the final output exceeds the {MAX_OUTPUT_BYTES} byte limit; filter or aggregate results before writing them"
+    )]
+    OutputTooLarge,
+    #[error("decision responses exceed the {0} byte limit for one System1 call")]
+    ResponseTooLarge(usize),
+    #[error("a decision batch may contain at most {MAX_BATCH_REQUESTS} requests")]
+    TooManyRequests,
+    #[error("a decision batch exceeds the {MAX_REQUEST_BYTES} byte limit")]
+    RequestTooLarge,
+    #[error(
+        "execution.memory_limit_mb is {} MiB, but the embedded Roc interpreter needs at least {required_mib} MiB of linear memory; set execution.memory_limit_mb to {required_mib} or more",
+        .limit / BYTES_PER_MIB,
+        required_mib = .required.div_ceil(BYTES_PER_MIB)
+    )]
+    MemoryLimit { limit: usize, required: usize },
+    #[error("failed to configure Wasmtime: {0}")]
+    Engine(wasmtime::Error),
+    #[error("failed to compile the Roc interpreter: {0}")]
+    Load(wasmtime::Error),
+    #[error("failed to instantiate the Roc interpreter: {0}")]
+    Instantiate(wasmtime::Error),
+    #[error("the Roc interpreter failed: {0}")]
+    Host(wasmtime::Error),
     #[error("the interpreter could not allocate {0} bytes of guest memory")]
     GuestAllocation(usize),
     #[error("guest memory access at {ptr} with length {len} is out of bounds")]
@@ -53,98 +112,82 @@ pub(super) enum RocError {
     InvalidUtf8 { stream: &'static str },
     #[error("unexpected {kind} {name}")]
     UnexpectedInterface { kind: &'static str, name: String },
-    #[error("failed to compile the interpreter: {0}")]
-    Compile(wasmtime::Error),
-    #[error("failed to instantiate the interpreter: {0}")]
-    Instantiate(wasmtime::Error),
-    #[error("guest trapped: {trap}")]
-    Trap { trap: Trap, diagnostics: String },
-    #[error("guest ran out of fuel")]
-    FuelExhausted,
-    #[error("{stream} exceeds the {limit} byte limit")]
-    OutputLimit { stream: &'static str, limit: usize },
-    #[error("Roc program failed with exit code {exit_code}")]
-    Failed {
-        exit_code: u8,
-        stdout: String,
-        diagnostics: String,
-    },
-    #[error("execution exceeded the {}ms deadline", .0.as_millis())]
-    Timeout(Duration),
-    #[error("execution cancelled")]
-    Cancelled,
-    #[error("decision request envelope exceeds the {MAX_REQUEST_BYTES} byte limit")]
-    RequestTooLarge,
-    #[error("decision batch exceeds {MAX_BATCH_REQUESTS} requests")]
-    TooManyRequests,
     #[error("decision request envelope is malformed")]
     MalformedRequest,
-    #[error("decision responses exceed the {0} byte limit")]
-    ResponseTooLarge(usize),
     #[error("decision response protocol violated: {0}")]
     ResponseProtocol(&'static str),
-    #[error("no final output; call Output.write! exactly once")]
-    MissingOutput,
-    #[error("Output.write! accepted a final result more than once")]
-    MultipleOutputs,
+}
+
+impl RocError {
+    #[must_use]
+    pub(super) const fn kind(&self) -> &'static str {
+        match self {
+            Self::SourceTooLarge(_) => "source_too_large",
+            Self::Compile(_) => "compile_error",
+            Self::Runtime(_) => "runtime_error",
+            Self::OutOfMemory { .. } | Self::ArenaExhausted => OUT_OF_MEMORY_KIND,
+            Self::FuelExhausted(_) => "fuel_exhausted",
+            Self::Timeout(_) => TIMEOUT_KIND,
+            Self::Cancelled => "cancelled",
+            Self::MissingOutput => "missing_output",
+            Self::OutputNotJson | Self::MultipleOutputs => "invalid_output",
+            Self::OutputTooLarge => "result_too_large",
+            Self::ResponseTooLarge(_) => "response_too_large",
+            Self::TooManyRequests | Self::RequestTooLarge => "batch_too_large",
+            Self::MemoryLimit { .. }
+            | Self::Engine(_)
+            | Self::Load(_)
+            | Self::Instantiate(_)
+            | Self::Host(_)
+            | Self::GuestAllocation(_)
+            | Self::InvalidMemoryAccess { .. }
+            | Self::InvalidUtf8 { .. }
+            | Self::UnexpectedInterface { .. }
+            | Self::MalformedRequest
+            | Self::ResponseProtocol(_) => ENGINE_KIND,
+        }
+    }
+}
+
+fn details(diagnostics: &str) -> String {
+    if diagnostics.is_empty() {
+        String::new()
+    } else {
+        format!(":\n{diagnostics}")
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub(super) timeout: Duration,
     pub(super) memory_bytes: usize,
+    pub(super) vcpu_per_execution: Option<f64>,
     pub(super) fuel: u64,
-    pub(super) stdout_bytes: usize,
-    pub(super) diagnostics_bytes: usize,
     pub(super) response_bytes: usize,
 }
 
-pub(super) const LIMITS: Limits = Limits {
-    timeout: Duration::from_secs(30),
-    memory_bytes: 256 * 1024 * 1024,
-    fuel: 50_000_000_000,
-    stdout_bytes: 64 * 1024,
-    diagnostics_bytes: 256 * 1024,
-    response_bytes: 16 * 1024 * 1024,
-};
+impl Limits {
+    #[must_use]
+    pub(super) const fn new(
+        timeout: Duration,
+        memory_bytes: usize,
+        vcpu_per_execution: Option<f64>,
+    ) -> Self {
+        Self {
+            timeout,
+            memory_bytes,
+            vcpu_per_execution,
+            fuel: timeout.as_secs().saturating_mul(FUEL_PER_SECOND),
+            response_bytes: MAX_RESPONSE_BYTES,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Execution {
     deadline: Instant,
     timeout: Duration,
     cancellation: CancellationToken,
-}
-
-pub(super) struct Host {
-    limits: Limits,
-    store_limits: StoreLimits,
-    execution: Execution,
-    system1: Arc<System1>,
-    budget: Cell<Budget>,
-    pending: Option<Vec<u8>>,
-    output: Option<serde_json::Value>,
-    stdout: Vec<u8>,
-    diagnostics: Vec<u8>,
-}
-
-#[derive(Debug)]
-pub(super) struct Output {
-    pub(super) stdout: String,
-    pub(super) diagnostics: String,
-    pub(super) result: Option<serde_json::Value>,
-    pub(super) fuel_consumed: u64,
-    pub(super) initial_memory_bytes: usize,
-    pub(super) final_memory_bytes: usize,
-}
-
-impl Output {
-    pub(super) fn into_result(self) -> Result<serde_json::Value, RocError> {
-        self.result.ok_or(RocError::MissingOutput)
-    }
-}
-
-pub(super) struct Interpreter {
-    pre: InstancePre<Host>,
 }
 
 impl Execution {
@@ -159,9 +202,114 @@ impl Execution {
     }
 }
 
+pub(super) struct Host {
+    memory_bytes: usize,
+    memory_exhausted: bool,
+    response_bytes: usize,
+    execution: Execution,
+    system1: Arc<System1>,
+    budget: Budget,
+    pending: Option<Vec<u8>>,
+    output: Option<serde_json::Value>,
+    rejected: Option<RocError>,
+    diagnostics: Vec<u8>,
+}
+
+impl Host {
+    fn out_of_memory(&self) -> RocError {
+        RocError::OutOfMemory {
+            limit: self.memory_bytes,
+            diagnostics: String::from_utf8_lossy(&self.diagnostics).trim().to_owned(),
+        }
+    }
+
+    fn finish(self, exit_code: u32) -> Result<serde_json::Value, RocError> {
+        let diagnostics = String::from_utf8_lossy(&self.diagnostics).trim().to_owned();
+        match (exit_code, self.output, self.rejected) {
+            (0, Some(output), _) => Ok(output),
+            (0 | MAIN_FAILED, None, Some(rejected)) => Err(rejected),
+            (0, None, None) => Err(RocError::MissingOutput),
+            _ if self.memory_exhausted => Err(RocError::OutOfMemory {
+                limit: self.memory_bytes,
+                diagnostics,
+            }),
+            (MAIN_FAILED, ..) => Err(RocError::Runtime(diagnostics)),
+            (RUNTIME_ERROR, ..) => Err(RocError::Runtime(format!(
+                "Roc runtime error{}",
+                details(&diagnostics)
+            ))),
+            (ARENA_EXHAUSTED, ..) => Err(RocError::ArenaExhausted),
+            (COMPILATION_FAILED, ..) => Err(RocError::Compile(diagnostics)),
+            (exit_code, ..) => Err(RocError::UnexpectedInterface {
+                kind: "exit code",
+                name: exit_code.to_string(),
+            }),
+        }
+    }
+}
+
+impl ResourceLimiter for Host {
+    fn memory_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        if maximum.is_some_and(|maximum| desired > maximum) {
+            return Ok(false);
+        }
+        let allowed = desired <= self.memory_bytes;
+        self.memory_exhausted |= !allowed;
+        Ok(allowed)
+    }
+
+    fn table_growing(
+        &mut self,
+        _current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        Ok(maximum.is_none_or(|maximum| desired <= maximum))
+    }
+
+    fn instances(&self) -> usize {
+        1
+    }
+
+    fn tables(&self) -> usize {
+        1
+    }
+
+    fn memories(&self) -> usize {
+        1
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Output {
+    pub(super) result: serde_json::Value,
+    pub(super) fuel_consumed: u64,
+    pub(super) memory_bytes: usize,
+}
+
+#[derive(Clone)]
+pub(super) struct Interpreter {
+    pre: InstancePre<Host>,
+    minimum_memory_bytes: usize,
+}
+
 impl Interpreter {
-    pub(super) fn new(engine: &Engine, wasm: &[u8]) -> Result<Self, RocError> {
-        let module = Module::new(engine, wasm).map_err(RocError::Compile)?;
+    pub(super) fn load() -> Result<Self, RocError> {
+        let interpreter = Self::new(&engine()?, INTERPRETER);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        unsafe {
+            libc::malloc_trim(0);
+        }
+        interpreter
+    }
+
+    fn new(engine: &Engine, wasm: &[u8]) -> Result<Self, RocError> {
+        let module = Module::new(engine, wasm).map_err(RocError::Load)?;
         let write = FuncType::new(engine, [ValType::I32, ValType::I32], []);
         let call = FuncType::new(engine, [ValType::I32, ValType::I32], [ValType::I32]);
         for import in module.imports() {
@@ -183,46 +331,70 @@ impl Interpreter {
                 });
             }
         }
+        let minimum_memory_bytes = match module.get_export("memory") {
+            Some(ExternType::Memory(memory)) => memory
+                .minimum()
+                .checked_mul(memory.page_size())
+                .and_then(|bytes| usize::try_from(bytes).ok()),
+            _ => None,
+        }
+        .ok_or_else(|| RocError::UnexpectedInterface {
+            kind: "export",
+            name: "memory".to_owned(),
+        })?;
         let mut linker = Linker::new(engine);
         link(&mut linker).map_err(RocError::Instantiate)?;
         let pre = linker
             .instantiate_pre(&module)
             .map_err(RocError::Instantiate)?;
-        Ok(Self { pre })
+        Ok(Self {
+            pre,
+            minimum_memory_bytes,
+        })
     }
 
-    pub(super) fn store(
+    #[must_use]
+    pub(super) const fn minimum_memory_bytes(&self) -> usize {
+        self.minimum_memory_bytes
+    }
+
+    pub(super) fn check(&self, limits: &Limits) -> Result<(), RocError> {
+        if limits.memory_bytes < self.minimum_memory_bytes {
+            return Err(RocError::MemoryLimit {
+                limit: limits.memory_bytes,
+                required: self.minimum_memory_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn store(
         &self,
         limits: Limits,
         system1: Arc<System1>,
         cancellation: CancellationToken,
         deadline: Instant,
     ) -> Result<Store<Host>, RocError> {
-        let budget = Cell::new(system1.budget());
         let mut store = Store::new(
             self.pre.module().engine(),
             Host {
-                limits,
-                store_limits: StoreLimitsBuilder::new()
-                    .memory_size(limits.memory_bytes)
-                    .instances(1)
-                    .memories(1)
-                    .tables(1)
-                    .build(),
+                memory_bytes: limits.memory_bytes,
+                memory_exhausted: false,
+                response_bytes: limits.response_bytes,
                 execution: Execution {
                     deadline,
                     timeout: limits.timeout,
                     cancellation,
                 },
+                budget: system1.budget(),
                 system1,
-                budget,
                 pending: None,
                 output: None,
-                stdout: Vec::new(),
+                rejected: None,
                 diagnostics: Vec::new(),
             },
         );
-        store.limiter(|host| &mut host.store_limits);
+        store.limiter(|host| host);
         store.set_fuel(limits.fuel).map_err(RocError::Instantiate)?;
         store
             .fuel_async_yield_interval(Some(YIELD_FUEL))
@@ -238,11 +410,28 @@ impl Interpreter {
         cancellation: CancellationToken,
     ) -> Result<Output, RocError> {
         let deadline = Instant::now() + limits.timeout;
-        let work = self.execute(source, limits, system1, cancellation.clone(), deadline);
+        let mut work =
+            std::pin::pin!(self.execute(source, limits, system1, cancellation.clone(), deadline));
+        let mut throttle = limits.vcpu_per_execution.map(Throttle::new);
+        let mut pause = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
+        let mut paused = false;
+        let throttled = std::future::poll_fn(|cx| {
+            if let Some(throttle) = &mut throttle {
+                if !paused && let Some(duration) = throttle.pace(deadline) {
+                    pause.as_mut().reset((Instant::now() + duration).into());
+                    paused = true;
+                }
+                if paused {
+                    ready!(pause.as_mut().poll(cx));
+                    paused = false;
+                }
+            }
+            work.as_mut().poll(cx)
+        });
         tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(RocError::Cancelled),
-            result = tokio::time::timeout_at(deadline.into(), work) => {
+            result = tokio::time::timeout_at(deadline.into(), throttled) => {
                 result.unwrap_or(Err(RocError::Timeout(limits.timeout)))
             }
         }
@@ -264,7 +453,13 @@ impl Interpreter {
             .pre
             .instantiate_async(&mut store)
             .await
-            .map_err(RocError::Instantiate)?;
+            .map_err(|error| {
+                if store.data().memory_exhausted {
+                    store.data().out_of_memory()
+                } else {
+                    RocError::Instantiate(error)
+                }
+            })?;
         let memory =
             instance
                 .get_memory(&mut store, "memory")
@@ -272,20 +467,19 @@ impl Interpreter {
                     kind: "export",
                     name: "memory".to_owned(),
                 })?;
-        let initial_memory_bytes = memory.data_size(&store);
         let init: TypedFunc<(), ()> = typed(&instance, &mut store, "init")?;
         let allocate_buffer: TypedFunc<u32, u32> = typed(&instance, &mut store, "allocateBuffer")?;
         let compile_and_run: TypedFunc<(u32, u32), u32> =
             typed(&instance, &mut store, "compileAndRun")?;
         init.call_async(&mut store, ())
             .await
-            .map_err(|error| fault(error, &store))?;
+            .map_err(|error| fault(error, &store, limits.fuel))?;
         let len =
             u32::try_from(source.len()).map_err(|_| RocError::SourceTooLarge(source.len()))?;
         let ptr = allocate_buffer
             .call_async(&mut store, len)
             .await
-            .map_err(|error| fault(error, &store))?;
+            .map_err(|error| fault(error, &store, limits.fuel))?;
         if ptr == 0 {
             return Err(RocError::GuestAllocation(source.len()));
         }
@@ -295,47 +489,21 @@ impl Interpreter {
         let exit_code = compile_and_run
             .call_async(&mut store, (ptr, len))
             .await
-            .map_err(|error| fault(error, &store))?;
-        let fuel_consumed = limits.fuel - store.get_fuel().map_err(RocError::Instantiate)?;
-        let final_memory_bytes = memory.data_size(&store);
+            .map_err(|error| fault(error, &store, limits.fuel))?;
+        let fuel_consumed = limits.fuel - store.get_fuel().map_err(RocError::Host)?;
+        let memory_bytes = memory.data_size(&store);
         let host = store.into_data();
-        let stdout = String::from_utf8(host.stdout)
-            .map_err(|_| RocError::InvalidUtf8 { stream: "stdout" })?;
-        let diagnostics =
-            String::from_utf8(host.diagnostics).map_err(|_| RocError::InvalidUtf8 {
-                stream: "diagnostics",
-            })?;
-        match u8::try_from(exit_code) {
-            Ok(0) => host.execution.check().map(|()| Output {
-                stdout,
-                diagnostics,
-                result: host.output,
-                fuel_consumed,
-                initial_memory_bytes,
-                final_memory_bytes,
-            }),
-            Ok(exit_code) => Err(RocError::Failed {
-                exit_code,
-                stdout,
-                diagnostics,
-            }),
-            Err(_) => Err(RocError::UnexpectedInterface {
-                kind: "exit code",
-                name: exit_code.to_string(),
-            }),
-        }
+        host.execution.check()?;
+        Ok(Output {
+            result: host.finish(exit_code)?,
+            fuel_consumed,
+            memory_bytes,
+        })
     }
 }
 
 fn link(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
-    linker.func_wrap("env", "js_echo", |caller: Caller<'_, Host>, ptr, len| {
-        capture(caller, ptr, len, Stream::Stdout)
-    })?;
-    for name in ["js_stderr", "diagnostic_write"] {
-        linker.func_wrap("env", name, |caller: Caller<'_, Host>, ptr, len| {
-            capture(caller, ptr, len, Stream::Diagnostics)
-        })?;
-    }
+    linker.func_wrap("env", "diagnostic_write", diagnostic_write)?;
     linker.func_wrap("env", "output_write", output_write)?;
     linker.func_wrap_async(
         "env",
@@ -346,12 +514,6 @@ fn link(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     )?;
     linker.func_wrap("env", "system1_response", system1_response)?;
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum Stream {
-    Stdout,
-    Diagnostics,
 }
 
 fn memory(caller: &mut Caller<'_, Host>) -> Result<Memory, RocError> {
@@ -370,30 +532,13 @@ fn guest_slice(data: &[u8], ptr: u32, len: u32) -> Result<&[u8], RocError> {
         .ok_or(RocError::InvalidMemoryAccess { ptr, len })
 }
 
-fn capture(
-    mut caller: Caller<'_, Host>,
-    ptr: u32,
-    len: u32,
-    stream: Stream,
-) -> wasmtime::Result<()> {
+fn diagnostic_write(mut caller: Caller<'_, Host>, ptr: u32, len: u32) -> wasmtime::Result<()> {
     let memory = memory(&mut caller)?;
     let (data, host) = memory.data_and_store_mut(&mut caller);
     let bytes = guest_slice(data, ptr, len)?;
-    let (buffer, limit, name) = match stream {
-        Stream::Stdout => (&mut host.stdout, host.limits.stdout_bytes, "stdout"),
-        Stream::Diagnostics => (
-            &mut host.diagnostics,
-            host.limits.diagnostics_bytes,
-            "diagnostics",
-        ),
-    };
-    if bytes.len() > limit - buffer.len() {
-        return Err(wasmtime::Error::new(RocError::OutputLimit {
-            stream: name,
-            limit,
-        }));
-    }
-    buffer.extend_from_slice(bytes);
+    let available = MAX_DIAGNOSTIC_BYTES - host.diagnostics.len();
+    host.diagnostics
+        .extend_from_slice(&bytes[..bytes.len().min(available)]);
     Ok(())
 }
 
@@ -404,15 +549,16 @@ fn output_write(mut caller: Caller<'_, Host>, ptr: u32, len: u32) -> wasmtime::R
     let memory = memory(&mut caller)?;
     let (data, host) = memory.data_and_store_mut(&mut caller);
     let bytes = guest_slice(data, ptr, len)?;
-    if bytes.len() > MAX_EXECUTE_RESULT_BYTES {
+    if bytes.len() > MAX_OUTPUT_BYTES {
+        host.rejected = Some(RocError::OutputTooLarge);
         return Ok(OUTPUT_TOO_LARGE);
     }
-    match serde_json::from_slice(bytes) {
-        Ok(value) => {
-            host.output = Some(value);
-            Ok(OUTPUT_ACCEPTED)
-        }
-        Err(_) => Ok(OUTPUT_NOT_JSON),
+    if let Ok(value) = serde_json::from_slice(bytes) {
+        host.output = Some(value);
+        Ok(OUTPUT_ACCEPTED)
+    } else {
+        host.rejected = Some(RocError::OutputNotJson);
+        Ok(OUTPUT_NOT_JSON)
     }
 }
 
@@ -435,7 +581,7 @@ async fn system1_request(
     let requests = admit(host, guest_slice(data, ptr, len)?)?;
     let system1 = Arc::clone(&host.system1);
     let execution = host.execution.clone();
-    let limit = host.limits.response_bytes;
+    let limit = host.response_bytes;
     let response = collect(&system1, &execution, requests, limit).await?;
     let len = u32::try_from(response.len()).map_err(|_| RocError::ResponseTooLarge(limit))?;
     caller.data_mut().pending = Some(response);
@@ -466,7 +612,7 @@ fn system1_response(
 }
 
 fn admit(
-    host: &Host,
+    host: &mut Host,
     envelope: &[u8],
 ) -> Result<Vec<Result<ValidatedRequest, DecideError>>, RocError> {
     let mut rest = envelope;
@@ -493,11 +639,7 @@ fn admit(
     }
     Ok(frames
         .into_iter()
-        .map(|json| {
-            host.system1
-                .preflight(host.budget.get())
-                .and_then(|()| host.system1.admit(&host.budget, json))
-        })
+        .map(|json| host.system1.admit(&mut host.budget, json))
         .collect())
 }
 
@@ -597,28 +739,27 @@ where
         })
 }
 
-fn fault(error: wasmtime::Error, store: &Store<Host>) -> RocError {
+fn fault(error: wasmtime::Error, store: &Store<Host>, fuel: u64) -> RocError {
     let error = match error.downcast::<RocError>() {
         Ok(error) => return error,
         Err(error) => error,
     };
+    let host = store.data();
     match error.downcast_ref::<Trap>() {
-        Some(Trap::OutOfFuel) => RocError::FuelExhausted,
-        Some(&trap) => RocError::Trap {
-            trap,
-            diagnostics: String::from_utf8_lossy(&store.data().diagnostics).into_owned(),
-        },
-        None => RocError::Instantiate(error),
+        Some(Trap::OutOfFuel) => RocError::FuelExhausted(fuel),
+        _ if host.memory_exhausted => host.out_of_memory(),
+        Some(trap) => RocError::Runtime(format!(
+            "the Roc program crashed ({trap}){}",
+            details(String::from_utf8_lossy(&host.diagnostics).trim())
+        )),
+        None => RocError::Host(error),
     }
 }
 
-pub(super) fn engine() -> &'static Engine {
-    static ENGINE: OnceLock<Engine> = OnceLock::new();
-    ENGINE.get_or_init(|| {
-        let mut config = Config::new();
-        config.consume_fuel(true);
-        Engine::new(&config).expect("Wasmtime engine configuration is valid")
-    })
+fn engine() -> Result<Engine, RocError> {
+    let mut config = Config::new();
+    config.consume_fuel(true);
+    Engine::new(&config).map_err(RocError::Engine)
 }
 
 #[cfg(test)]
