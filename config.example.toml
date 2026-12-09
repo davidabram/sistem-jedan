@@ -4,10 +4,4 @@ model = "typesafe/jev-1.14"
 api_key = "<your OpenRouter API key>"
 
 [execution]
-timeout_seconds = 5
-memory_limit_mb = 64
-# vcpu_per_execution = 0.2
-max_concurrent_requests = 8
-max_concurrent_executions = 4
-max_calls_per_execution = 32
-max_decision_input_total_mb = 8
+timeout_seconds = 30

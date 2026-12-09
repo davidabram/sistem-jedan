@@ -1,167 +1,96 @@
-use rmcp::ErrorData;
-use rmcp::RoleServer;
-use rmcp::ServerHandler;
+use std::sync::Arc;
+use std::time::Duration;
+
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, object,
 };
 use rmcp::service::RequestContext;
-use schemars::JsonSchema;
-use serde::Serialize;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
-use tokio_util::sync::CancellationToken;
-
+use rmcp::{ErrorData, RoleServer, ServerHandler};
+use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
-use crate::config::{BYTES_PER_MIB, ExecutionSettings};
-use crate::decisions::{
-    Client, MAX_NESTING_DEPTH, MAX_QUESTION_NAME_LEN, MIN_CHOICES, MIN_SCORE_LEVELS,
-};
-use crate::diagnostic;
-use crate::js::{
-    self, CALL_LIMIT_KIND, INPUT_BUDGET_KIND, INVALID_INPUT_KIND, JsError, OUT_OF_MEMORY_KIND,
-    PROVIDER_NOT_CONFIGURED_KIND, SYSTEM1_ERROR, System1, TIMEOUT_KIND,
-};
-use crate::memory;
+use crate::decisions::{self, Client};
+use crate::js;
+use crate::logic;
 
 const EXECUTE: &str = "execute";
-const MAX_SOURCE_BYTES: usize = BYTES_PER_MIB;
-const MAX_DECISION_INPUT_MIB: usize = js::MAX_DECISION_INPUT_BYTES / BYTES_PER_MIB;
-const MAX_EXECUTE_RESULT_MIB: usize = js::MAX_EXECUTE_RESULT_BYTES / BYTES_PER_MIB;
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_EXECUTIONS: usize = 4;
 
-#[derive(JsonSchema)]
-#[schemars(deny_unknown_fields)]
-struct ExecuteArgs {
-    #[schemars(rename = "code")]
-    _code: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-struct ExecuteOutput {
-    result: serde_json::Value,
-}
-
-#[derive(Debug, thiserror::Error)]
-enum ExecuteError {
-    #[error("invalid arguments: expected only a string `code` field")]
-    InvalidArguments,
-    #[error("JavaScript source exceeds the {MAX_SOURCE_BYTES} byte limit")]
-    SourceTooLarge,
-    #[error("all execution slots are busy")]
-    AtCapacity,
-    #[error("execution thread failed: {0}")]
-    Thread(#[from] tokio::task::JoinError),
-    #[error(transparent)]
-    Js(#[from] JsError),
-}
-
-impl ExecuteError {
-    const fn kind(&self) -> &'static str {
-        match self {
-            Self::InvalidArguments | Self::SourceTooLarge => "invalid_arguments",
-            Self::AtCapacity => "execution_capacity",
-            Self::Thread(_) => "engine",
-            Self::Js(error) => error.kind(),
-        }
-    }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    code: String,
 }
 
 #[derive(Clone)]
 pub(super) struct Server {
-    settings: ExecutionSettings,
-    system1: Arc<System1>,
+    client: Arc<Client>,
+    timeout: Duration,
     executions: Arc<Semaphore>,
 }
 
 impl Server {
-    pub(super) fn new(settings: ExecutionSettings, client: Option<Client>) -> Self {
-        let system1 = System1::new(
-            client,
-            settings.max_concurrent_requests,
-            settings.max_calls_per_execution,
-            settings.max_decision_input_total,
-        );
+    pub(super) fn new(client: Client, timeout: Duration) -> Self {
         Self {
-            executions: Arc::new(Semaphore::new(settings.max_concurrent_executions)),
-            system1: Arc::new(system1),
-            settings,
+            client: Arc::new(client),
+            timeout,
+            executions: Arc::new(Semaphore::new(MAX_CONCURRENT_EXECUTIONS)),
         }
     }
 
-    fn execute_tool(&self) -> Tool {
-        let settings = &self.settings;
-        Tool::new(
-            EXECUTE,
-            format!(
-                r#"Runs the UTF-8 `code` (up to {MAX_SOURCE_BYTES} bytes) as the body of an async function in a fresh QuickJS runtime. Use top-level `await` and explicitly `return` a JSON-serializable value. The response is {{"result": value}}. Await or return every promise whose outcome matters. Detached promises may never finish. Scripts have no filesystem, environment, module, timer or network access except `system1.decide()`.
+    fn tool(&self) -> Tool {
+        let description = format!(
+            r#"Runs `code` as the body of an async function in a fresh QuickJS runtime and returns {{"result": value}}. Use top-level `await` and explicitly `return` a JSON-serializable value. Scripts have no filesystem, environment, module, timer or network access. There are two host APIs: `system1.decide({{state, questions}})` for probabilistic judgments and `logic.evaluate({{program, facts, query}})` for Datalog inference.
 
-`system1.decide({{state, questions}})` uses the configured Decisions API. Unknown fields are rejected.
-- State is a string, object or array, nested at most {MAX_NESTING_DEPTH} levels.
-- Supply one or more named questions. Names use 1–{MAX_QUESTION_NAME_LEN} ASCII letters, digits, underscores or hyphens. Instructions and criteria descriptions must be nonblank.
-- `noul`: needs `instructions`, criteria `{{true: "...", false: "..."}}` or both. Answer has `noul` (probability 0–1).
-- `choice`: criteria map at least {MIN_CHOICES} IDs to descriptions. Answer has `choice` (an ID) and optional `probabilities`.
-- `score`: criteria list at least {MIN_SCORE_LEVELS} descriptions in ascending order. Answer has `score`, the probability-weighted level from 0 to criteria.length − 1 and often fractional (round it or take the most probable level for one level), optional `probabilities` and `legend` with canonical decimal keys such as "0".
-- Each question takes optional `instructions`. Answers may include `confidence`. Always check `answer.type` for `refusal` before reading type-specific fields.
+`system1.decide` calls the Decisions API and resolves to {{id, model, provider, answers, usage}} with answers keyed by question name.
 
-The decision resolves to `{{id, model, provider, answers, usage}}`, with answers keyed by question name. `id`, `provider`, `confidence` and the `usage` cost fields may be `null`. Example:
-`const d = await system1.decide({{state: "Checkout fails in Safari", questions: {{bug: {{type: "noul", instructions: "Is this a bug?"}}}}}}); const a = d.answers.bug; return a.type === "noul" ? a.noul : null;`
+- `state` is a string, object or array.
+- `questions` maps names (1–{name} ASCII letters, digits, `_` or `-`) to questions. Each takes optional `instructions`. Unknown fields are rejected.
+- `noul`: needs `instructions`, `criteria: {{true: "...", false: "..."}}` or both. Answer: `noul`, a probability from 0 to 1.
+- `choice`: `criteria` maps at least 2 IDs to descriptions. Answer: `choice` (an ID) and optional `probabilities`.
+- `score`: `criteria` lists at least 2 level descriptions in ascending order. Answer: `score` from 0 to criteria.length − 1, often fractional, with optional `probabilities` and `legend`.
+- Answers may include `confidence`. Any answer can be `{{type: "refusal"}}`, so check `answer.type` first.
 
-A decision can reject with a `{SYSTEM1_ERROR}` whose `kind` explains the failure, including `{PROVIDER_NOT_CONFIGURED_KIND}`, `{CALL_LIMIT_KIND}`, `{INPUT_BUDGET_KIND}`, `{INVALID_INPUT_KIND}` and provider failures. Serialized input within the per-decision limit is charged to the execution's input budget before validation and is never refunded. A call is charged only once its input validates, so invalid input spends input bytes but no calls. Clients may run tool calls one at a time, so run independent decisions inside one script with Promise.all and use try/catch or Promise.allSettled to keep partial results. An uncaught decision rejection fails the execution.
+Run independent decisions concurrently with Promise.all, or Promise.allSettled to keep partial results. A failed decision rejects with an Error.
 
-Limits per execution are {timeout} s, {memory} MiB of QuickJS backing allocations (host memory used outside QuickJS is not counted), {cpu}{calls} decision calls, {MAX_DECISION_INPUT_MIB} MiB of JSON per decision input, {input_total} MiB of admitted decision input JSON in total and {MAX_EXECUTE_RESULT_MIB} MiB of JSON for the result. At most {executions} executions and {requests} inference requests run concurrently. Inference waits count toward the deadline.
+Example: `const d = await system1.decide({{state: "Checkout fails in Safari", questions: {{bug: {{type: "noul", instructions: "Is this a bug?"}}}}}}); const a = d.answers.bug; return a.type === "noul" ? a.noul : null;`
 
-Execution errors return `{{"error": {{"kind", "message"}}}}` with `isError: true`. Excess executions fail immediately with `{capacity}`. Pending promises and running code both fail with `{TIMEOUT_KIND}` on deadline expiry. Allocator exhaustion fails with `{OUT_OF_MEMORY_KIND}`. Use an explicit return to avoid `{missing}` and filter or aggregate results to avoid `{too_large}`."#,
-                timeout = settings.limits.timeout.as_secs(),
-                memory = settings.limits.memory_limit.get() / BYTES_PER_MIB,
-                cpu = settings
-                    .limits
-                    .vcpu_per_execution
-                    .map_or_default(|share| format!("{share} vCPU (CPU-bound code is paused to stay under it), ")),
-                calls = settings.max_calls_per_execution,
-                input_total = settings.max_decision_input_total.get() / BYTES_PER_MIB,
-                executions = settings.max_concurrent_executions,
-                requests = settings.max_concurrent_requests,
-                capacity = ExecuteError::AtCapacity.kind(),
-                missing = JsError::MissingReturn.kind(),
-                too_large = JsError::ResultTooLarge.kind(),
-            ),
-            rmcp::model::JsonObject::new(),
-        )
-        .with_input_schema::<ExecuteArgs>()
-        .with_output_schema::<ExecuteOutput>()
-    }
+`logic.evaluate` synchronously runs an Ascent Datalog program in a fresh interpreter and returns the queried relations as {{name: [[...], ...]}}, tuples sorted ascending.
 
-    async fn execute(
-        &self,
-        arguments: Option<rmcp::model::JsonObject>,
-        cancellation: CancellationToken,
-    ) -> Result<CallToolResult, ExecuteError> {
-        let code = arguments
-            .as_ref()
-            .filter(|fields| fields.len() == 1)
-            .and_then(|fields| fields.get("code"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or(ExecuteError::InvalidArguments)?;
-        if code.len() > MAX_SOURCE_BYTES {
-            return Err(ExecuteError::SourceTooLarge);
-        }
-        let permit = Arc::clone(&self.executions)
-            .try_acquire_owned()
-            .map_err(|_| ExecuteError::AtCapacity)?;
-        tracing::info!(code_bytes = code.len(), "executing JavaScript");
-        let code = code.to_owned();
-        let limits = self.settings.limits;
-        let system1 = Arc::clone(&self.system1);
-        let runtime = tokio::runtime::Handle::current();
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let result = runtime.block_on(js::run(&code, limits, system1, cancellation));
-            memory::release_free_memory();
-            result
-        })
-        .await??;
-        Ok(CallToolResult::structured(json!(ExecuteOutput { result })))
+- `program`: Ascent source, e.g. `relation edge(i32, i32); relation path(i32, i32); path(x, y) <-- edge(x, y); path(x, z) <-- edge(x, y), path(y, z);`. Conditions use `if`, e.g. `if *p >= 80`; negation uses `!rel(x)`; nullary relations like `relation answered();` act as flags.
+- `facts` (optional): maps relation names to arrays of tuples, e.g. {{edge: [[1, 2], [2, 3]]}}; a nullary fact is `[[]]`.
+- `query`: relation names to return.
+- Relations in `facts` or `query` may only use `String`, `bool`, `i32` and `f64` columns. Unknown relations, wrong arity and type mismatches (including non-integers or out-of-range numbers for `i32`) throw an Error whose message starts with `logic.evaluate:`.
+- Turn answers into facts and keep refusals distinct from negative answers, e.g. `risk: a.type === "noul" ? [[Math.round(a.noul * 100)]] : []` plus `answered: a.type === "noul" ? [[]] : []`.
+
+Limits: a {timeout} s deadline per execution covering both JavaScript and pending decisions, a {memory} MiB QuickJS heap, {calls} decide() calls per execution (every call counts), {input} MiB of JSON per decide() input, {result} MiB of JSON in the result and {source} MiB of source. At most {executions} executions and {requests} inference requests run at once; extra executions fail immediately. Promises still pending at the deadline fail the execution with a timeout. `logic.evaluate` accepts {logic_input} MiB of JSON input and stops after {iterations} fixpoint iterations per stratum, but runs natively outside the QuickJS heap limit and cannot be interrupted, so the deadline and cancellation take effect only after it returns. Keep programs small and bounded."#,
+            name = decisions::MAX_QUESTION_NAME_BYTES,
+            timeout = self.timeout.as_secs(),
+            memory = js::MEMORY_LIMIT >> 20,
+            calls = decisions::MAX_CALLS,
+            input = decisions::MAX_INPUT_BYTES >> 20,
+            result = js::MAX_RESULT_BYTES >> 20,
+            source = MAX_SOURCE_BYTES >> 20,
+            executions = MAX_CONCURRENT_EXECUTIONS,
+            requests = decisions::MAX_CONCURRENT_REQUESTS,
+            logic_input = logic::MAX_INPUT_BYTES >> 20,
+            iterations = logic::MAX_ITERATIONS,
+        );
+        let input = object(json!({
+            "type": "object",
+            "properties": {"code": {"type": "string"}},
+            "required": ["code"],
+            "additionalProperties": false,
+        }));
+        let output = object(json!({
+            "type": "object",
+            "properties": {"result": {}},
+            "required": ["result"],
+        }));
+        Tool::new(EXECUTE, description, input).with_raw_output_schema(Arc::new(output))
     }
 }
 
@@ -173,10 +102,7 @@ impl ServerHandler for Server {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        match name {
-            EXECUTE => Some(self.execute_tool()),
-            _ => None,
-        }
+        (name == EXECUTE).then(|| self.tool())
     }
 
     fn list_tools(
@@ -184,9 +110,7 @@ impl ServerHandler for Server {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> {
-        std::future::ready(Ok(ListToolsResult::with_all_items(vec![
-            self.execute_tool(),
-        ])))
+        std::future::ready(Ok(ListToolsResult::with_all_items(vec![self.tool()])))
     }
 
     async fn call_tool(
@@ -194,35 +118,41 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        match request.name.as_ref() {
-            EXECUTE => {
-                let result = tokio::select! {
-                    biased;
-                    () = context.ct.cancelled() => return Err(ErrorData::internal_error("execution cancelled", None)),
-                    result = self.execute(request.arguments, context.ct.clone()) => {
-                        if context.ct.is_cancelled() {
-                            return Err(ErrorData::internal_error("execution cancelled", None));
-                        }
-                        result
-                    },
-                };
-                match result {
-                    Ok(result) => Ok(result.into()),
-                    Err(error) => {
-                        let kind = error.kind();
-                        let message = diagnostic::message(error);
-                        tracing::info!(kind, %message, "execute failed");
-                        Ok(CallToolResult::structured_error(json!({
-                            "error": { "kind": kind, "message": message }
-                        }))
-                        .into())
-                    }
-                }
-            }
-            name => Err(ErrorData::invalid_params(
-                diagnostic::message(format_args!("unknown tool: {name}")),
+        if request.name != EXECUTE {
+            return Err(ErrorData::invalid_params(
+                format!("unknown tool: {}", request.name),
                 None,
-            )),
+            ));
         }
+        let arguments = serde_json::Value::Object(request.arguments.unwrap_or_default());
+        let Arguments { code } = serde_json::from_value(arguments)
+            .map_err(|error| ErrorData::invalid_params(error.to_string(), None))?;
+        if code.len() > MAX_SOURCE_BYTES {
+            return Err(ErrorData::invalid_params(
+                format!("code exceeds {MAX_SOURCE_BYTES} bytes"),
+                None,
+            ));
+        }
+        let Ok(permit) = Arc::clone(&self.executions).try_acquire_owned() else {
+            return Ok(failure(format!(
+                "all {MAX_CONCURRENT_EXECUTIONS} execution slots are busy"
+            )));
+        };
+        let timeout = self.timeout;
+        let client = Arc::clone(&self.client);
+        let runtime = tokio::runtime::Handle::current();
+        let execution = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            runtime.block_on(js::run(&code, timeout, client, context.ct))
+        });
+        Ok(match execution.await {
+            Ok(Ok(result)) => CallToolResult::structured(json!({ "result": result })).into(),
+            Ok(Err(error)) => failure(error.to_string()),
+            Err(error) => failure(format!("execution thread failed: {error}")),
+        })
     }
+}
+
+fn failure(message: String) -> CallToolResponse {
+    CallToolResult::error(vec![ContentBlock::text(message)]).into()
 }
