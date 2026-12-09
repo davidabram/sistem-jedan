@@ -9,11 +9,14 @@ use rquickjs::{
 use tokio_util::sync::CancellationToken;
 
 use crate::decisions::{self, Client, Request};
+use crate::logic;
 
 pub(super) const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 pub(super) const MAX_RESULT_BYTES: usize = 1024 * 1024;
 const STACK_LIMIT: usize = 512 * 1024;
 const MAX_MESSAGE_BYTES: usize = 8 * 1024;
+const DECIDE: &str = "system1.decide";
+const EVALUATE: &str = "logic.evaluate";
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -88,8 +91,9 @@ fn install<'js>(ctx: &Ctx<'js>, client: Arc<Client>) -> rquickjs::Result<()> {
                     Ok(request) => client.decide(&request).await,
                     Err(error) => Err(error),
                 }
-                .map_err(|error| throw(&ctx, &error))?;
-                let json = serde_json::to_string(&response).map_err(|error| throw(&ctx, &error))?;
+                .map_err(|error| throw(&ctx, DECIDE, &error))?;
+                let json = serde_json::to_string(&response)
+                    .map_err(|error| throw(&ctx, DECIDE, &error))?;
                 ctx.json_parse(json)
             }
         }),
@@ -97,7 +101,29 @@ fn install<'js>(ctx: &Ctx<'js>, client: Arc<Client>) -> rquickjs::Result<()> {
     .with_name("decide")?;
     let system1 = Object::new(ctx.clone())?;
     system1.set("decide", decide)?;
-    ctx.globals().set("system1", system1)
+    ctx.globals().set("system1", system1)?;
+
+    let evaluate = Function::new(ctx.clone(), |ctx: Ctx<'js>, input: Value<'js>| {
+        let json = evaluate(&ctx, input).map_err(|error| throw(&ctx, EVALUATE, &error))?;
+        ctx.json_parse(json)
+    })?
+    .with_name("evaluate")?;
+    let logic = Object::new(ctx.clone())?;
+    logic.set("evaluate", evaluate)?;
+    ctx.globals().set("logic", logic)
+}
+
+fn evaluate<'js>(ctx: &Ctx<'js>, input: Value<'js>) -> Result<String, logic::Error> {
+    let json = stringify(ctx, input).ok_or(logic::Error::Unserializable)?;
+    if json.len() > logic::MAX_INPUT_BYTES {
+        return Err(logic::Error::InputTooLarge);
+    }
+    let relations = logic::evaluate(&logic::Request::parse(&json)?)?;
+    let json = serde_json::to_string(&relations).map_err(|_| logic::Error::Unserializable)?;
+    if json.len() > MAX_RESULT_BYTES {
+        return Err(logic::Error::ResultTooLarge);
+    }
+    Ok(json)
 }
 
 fn prepare<'js>(
@@ -109,23 +135,27 @@ fn prepare<'js>(
         return Err(decisions::Error::CallLimit);
     }
     calls.set(calls.get() + 1);
-    let json = ctx
-        .json_stringify(input)
-        .ok()
-        .flatten()
-        .and_then(|json| json.to_string().ok());
-    let Some(json) = json else {
-        ctx.catch();
-        return Err(decisions::Error::Unserializable);
-    };
+    let json = stringify(ctx, input).ok_or(decisions::Error::Unserializable)?;
     if json.len() > decisions::MAX_INPUT_BYTES {
         return Err(decisions::Error::InputTooLarge);
     }
     Request::parse(&json)
 }
 
-fn throw(ctx: &Ctx<'_>, error: &impl std::fmt::Display) -> rquickjs::Error {
-    Exception::throw_message(ctx, &truncate(format!("system1.decide: {error}")))
+fn stringify<'js>(ctx: &Ctx<'js>, input: Value<'js>) -> Option<String> {
+    let json = ctx
+        .json_stringify(input)
+        .ok()
+        .flatten()
+        .and_then(|json| json.to_string().ok());
+    if json.is_none() {
+        ctx.catch();
+    }
+    json
+}
+
+fn throw(ctx: &Ctx<'_>, api: &str, error: &impl std::fmt::Display) -> rquickjs::Error {
+    Exception::throw_message(ctx, &truncate(format!("{api}: {error}")))
 }
 
 fn to_json<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<serde_json::Value, Error> {

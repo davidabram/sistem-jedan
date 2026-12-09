@@ -1,6 +1,7 @@
 mod config;
 mod decisions;
 mod js;
+mod logic;
 mod mcp;
 
 use std::process::ExitCode;
