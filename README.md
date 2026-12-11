@@ -2,139 +2,144 @@
 
 # sistem jedan
 
-An MCP server that lets AI coding agents run JavaScript that queries System 1 models through OpenRouter's [Decisions API](https://openrouter.ai/docs/guides/features/decisions).
+A code-mode MCP server. An agent submits JavaScript or TypeScript through one tool, `execute`. The server runs it in a fresh, OS-sandboxed [Ibex](https://github.com/expo/ibex) worker process, where `tools.system1.decide()` queries OpenRouter's [Decisions API](https://openrouter.ai/docs/guides/features/decisions). The execution returns a JSON result.
 
-> **Experimental.** The interface, config format and error kinds may change. The Decisions API is in alpha.
+> **Experimental.** The interface and config format may change. The Decisions API is in alpha.
 
-## What is it?
+## Installation
 
-`sistem-jedan` (Croatian for "system one") is a small Rust MCP server with one tool: `execute`. It runs JavaScript in a sandboxed [QuickJS](https://bellard.org/quickjs/) engine, where `system1.decide()` asks a System 1 model for a structured judgment: a probability, a choice or a score.
-
-**Why code mode?** Asking about 50 commits through a plain `decide` tool takes 50 tool calls, and all 50 answers land in the agent's context. With `execute`, the agent writes one script that runs the decisions concurrently, filters them, and returns only the risky ones.
-
-The API key stays in the server's config. Scripts never see it and can reach the network only through `system1.decide()`.
-
-## Quick Start
-
-You need [Nix](https://nixos.org/download/) with flakes (`x86_64-linux`, `aarch64-linux` or `aarch64-darwin`), an [OpenRouter](https://openrouter.ai) API key, and [Claude Code](https://claude.com/claude-code).
-
-**1. Install**
+You need [Nix](https://nixos.org/download/) with flakes and an [OpenRouter](https://openrouter.ai) API key.
 
 ```sh
-nix profile add github:davidabram/sistem-jedan   # older Nix: nix profile install
+nix profile add github:davidabram/sistem-jedan
 ```
 
-**2. Create the config** (owner-only permissions)
+## Configuration
 
-```sh
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/sistem-jedan"
-install -d -m 700 "$config_dir"
-(umask 077 && curl -fsSL -o "$config_dir/config.toml" \
-  https://raw.githubusercontent.com/davidabram/sistem-jedan/main/config.example.toml)
-"${EDITOR:-vi}" "$config_dir/config.toml"
-```
-
-**3. Set your key and model.** Replace the placeholder `api_key` with your OpenRouter key. `model` can be any Decisions API model:
+A provider configuration is required. The server reads the path given as its only argument, or `$XDG_CONFIG_HOME/sistem-jedan/config.toml` (default `~/.config/sistem-jedan/config.toml`). If the file is missing or invalid, the server prints the error to stderr and exits.
 
 ```toml
 [provider]
 endpoint = "https://openrouter.ai/api/alpha/decisions"
-model = "typesafe/jev-1.14"          # any Decisions API model
+model = "typesafe/jev-1.14"
 api_key = "<your OpenRouter API key>"
+
+[execution]
+timeout_seconds = 30   # optional, 1–3600, default 30
 ```
 
-**4. Register with Claude Code**
+Unknown keys are rejected. Keep the file at mode `600`. The API key stays in the server process and never reaches a worker.
+
+## Usage
+
+The server speaks MCP over stdio only. To register it with Claude Code:
 
 ```sh
 claude mcp add --scope user --transport stdio sistem-jedan -- ~/.nix-profile/bin/sistem-jedan
 ```
 
-**5. Verify**
+`execute` takes `{ "code": string }`, in JavaScript or TypeScript. Top-level `await` works. The code must `return` a JSON-serializable value or end with an expression, which comes back as `{ "result": value }`. `null` is a valid result. `undefined` and no value are errors. A failed execution returns `isError: true` with a text message.
+
+`tools.system1.decide({ state, questions })`:
+
+- `state` is a string, object or array.
+- `questions` maps names (1–64 chars of `A-Z a-z 0-9 _ -`) to questions. Each question takes optional `instructions`.
+
+| `type` | `criteria` | Answer |
+| --- | --- | --- |
+| `noul` | optional `{ true, false }`; needs `instructions` if omitted | `noul`: probability 0–1 |
+| `choice` | `{ id: "description", … }`, at least 2 | `choice`: an id; optional `probabilities` |
+| `score` | `["lowest", …, "highest"]`, at least 2 | `score`: 0 to `length - 1`, often fractional; optional `probabilities`, `legend` |
+
+Any answer can be `{ type: "refusal" }`, so check `answer.type`. The server checks that each response answers exactly the asked questions with the matching type, that a choice is one of the criteria, that a score is in range and that every probability and confidence is between 0 and 1. It does not check the probabilities for consistency. Responses that fail these checks reject. A failed `decide()` rejects with an `Error` whose message starts with `system1.decide:`. A call without `state` or `questions`, with input that isn't JSON or over the call limit throws a `TypeError` immediately instead.
+
+## Execution guarantees
+
+- Each execution runs in a fresh worker process, so no state carries over between executions. Built-in objects and `tools` are frozen.
+- Scripts run in Ibex's bytecode interpreter only, with no AOT compilation, shared memory or Web APIs.
+- One deadline (`timeout_seconds`) covers synchronous code and pending promises and decisions. An execution also stops after 1,000 million fuel units of interpreted instructions. Infinite loops and regular expressions end on whichever limit comes first.
+- The heap is limited to 64 MiB. The limit covers only the sandbox heap, not the rest of the worker process or the server's HTTP buffers and parsed requests.
+- Running out of time, fuel or memory stops the execution, and scripts can't catch it. Deep recursion throws a catchable `RangeError`.
+- An execution fails immediately if it ends waiting on a promise that can never settle.
+- When the MCP client cancels a request, the server kills the worker and cancels its in-flight decisions.
+- Scripts have no filesystem, environment variables, modules, timers, Web APIs, network access, `eval` or `Function`. The only host API is `tools.system1.decide()`, which can only reach the configured endpoint.
+- `Date.now()` returns the time the execution started and doesn't advance.
+- Decisions run concurrently with `Promise.all`. At most 8 inference requests run at once across the server, and extra calls queue within the deadline.
+- At most 4 executions run at once. Extra executions fail immediately.
+- Each execution can make up to 32 `decide()` calls, including calls the server rejects. Limits: 1 MiB of JSON per `decide()` input, 1 MiB per provider response, 1 MiB of JSON in the result, 1 MiB of source and 8 KiB per error message.
+
+## Architecture
+
+There is one executable with three modes:
+
+- `sistem-jedan [CONFIG_PATH]` is the MCP server. It reads the configuration, holds the API key and runs the Decisions API client.
+- `sistem-jedan --worker` is Ibex's own NDJSON worker (`ibex_agent::worker::run_worker`). The server starts a fresh one for every `execute` call and kills it afterwards. There is no pool and no reuse.
+- `sistem-jedan --sandbox-selftest` runs Ibex's strict OS sandbox self-test and exits.
+
+The worker modes are chosen before the Tokio runtime starts and before any configuration or credentials are read. For each execution the server starts a supervisor task that owns the execution slot, the worker process and the worker's decisions. The supervisor:
+
+1. Starts `sistem-jedan --worker` with an empty environment and piped stdin, stdout and stderr.
+2. Sends Ibex's `initTools` message, registering `system1.decide` as the only tool, then a `run` message with the code, the fuel budget, the remaining time and a grant of only `system1.decide`.
+3. Answers each `toolCall` from the worker by running the decision in the server and sending back a `toolResult`, until the worker sends `runResult`.
+4. Cancels and joins outstanding decisions, kills and reaps the worker, and only then frees the execution slot. This happens after success, failure, timeout, cancellation, a crash or a protocol error, and also if the MCP request handler is dropped, which cancels the supervisor but doesn't stop its cleanup. When the server shuts down, it waits for every supervisor to finish.
+
+One deadline, measured by the server, covers worker startup, compilation, execution, decisions and handling the result.
+
+## Security boundary
+
+The worker is treated as untrusted. It has no credentials, and the server checks everything it sends:
+
+- Only `initToolsResult`, `toolCall`, `cancelTool`, `runResult` and `error` messages are accepted, each with a fixed shape. Anything else, an unknown run ID, a call ID used earlier in the execution or a message over 8 MiB ends the execution and kills the worker.
+- Replies to a cancelled call are dropped, never sent to the worker.
+- Calls to any tool other than `system1.decide`, or more than 32 calls, end the execution. The server validates every request and response itself and limits inference to 8 concurrent requests across all executions.
+
+The worker confines itself with Ibex's strict OS sandbox before it reads any input, and exits if any step fails. Execution never falls back to running in the server process. The sandbox:
+
+- closes inherited file descriptors except stdio, clears the environment and disables core dumps;
+- sets `PR_SET_NO_NEW_PRIVS` and makes the process non-dumpable, so other processes of the same user can't read its memory or environment;
+- sets `RLIMIT_NOFILE` to 0 and installs a seccomp-bpf allowlist that blocks `open`, `socket`, `connect`, `execve`, executable mappings and signals to other processes.
+
+Ibex also reserves a hardened virtual address cage around the sandbox heap.
+
+The strict sandbox needs Linux on x86_64 or aarch64 with seccomp filters allowed. It needs no privileges, containers, Bubblewrap or Docker-in-Docker. To check a deployment, run this inside it:
 
 ```sh
-claude mcp get sistem-jedan
+IBEX_TEST_SECRET=1 sistem-jedan --sandbox-selftest
 ```
 
-If it fails to connect, run `~/.nix-profile/bin/sistem-jedan` directly. A bad config is logged to stderr and the server exits. A good config leaves it waiting on stdin; press Ctrl-D to stop it.
+It exits with status 0 and prints `ok: strict OS sandbox active (linux-seccomp-allowlist)` if the sandbox works there. If it fails, every `execute` call fails too.
 
-**6. Try it.** In Claude Code, ask:
+### Limitations
 
-> Use the sistem-jedan execute tool to ask system1 whether a commit titled "Drop legacy users table" is risky.
+- The strict sandbox has passed its self-test on a NixOS x86_64 host. It hasn't been run on Railway or aarch64 yet, so neither is known to be supported.
+- The sandbox can't stop a worker from using CPU or writing to its stdout and stderr until the deadline. The server reads at most 8 MiB per message, and at most 4 KiB of stderr when a worker crashes.
+- Memory is limited for the sandbox heap only. The worker process itself has no memory limit beyond the host's or the container's.
+- Each execution starts a new process, which adds a few milliseconds of startup.
+- On macOS, the worker refuses to start, because the strict sandbox is Linux-only.
 
-## Your first decision
+## Examples
 
-`execute` takes `{ "code": string }`. The code is the **body of an async function**, so top-level `await` works and you must `return` the result.
-
-```js
-const decision = await system1.decide({
-  state: { file: "src/checkout.js", diff: "-  total = subtotal + tax;\n+  total = subtotal;" },
-  questions: {
-    risky: { type: "noul", instructions: "Could this break production?" },
-  },
-});
-
-const answer = decision.answers.risky;
-if (answer.type === "refusal") return { risky: null }; // no answer, not 0
-return { risky: answer.noul };
-```
-
-```json
-{ "result": { "risky": 0.93 } }
-```
-
-The probability is model output and varies between runs.
-
-The resolved object contains `answers` (keyed by question name), `model`, `id` and `provider` (either may be `null`), and `usage` (token counts; cost fields may be `null`).
-
-## How code mode works
-
-```text
-agent ── execute({ code }) ──▶ QuickJS ── system1.decide() ──▶ Decisions API
-agent ◀── { "result": … } ──── QuickJS ◀── validated answers ──┘
-```
-
-Between calls it's plain JavaScript. Only the returned value goes back to the agent:
+Several decisions at once, returning only what matters:
 
 ```js
 const commits = [
   { sha: "a1f3", message: "Fix typo in README" },
   { sha: "b7c2", message: "Drop legacy users table" },
 ];
-
 const results = await Promise.all(commits.map(async (commit) => {
-  const { answers } = await system1.decide({
+  const { answers } = await tools.system1.decide({
     state: commit,
     questions: { risky: { type: "noul", instructions: "Could this break production?" } },
   });
-  const a = answers.risky;
-  return { sha: commit.sha, risk: a.type === "noul" ? a.noul : null };
+  return { sha: commit.sha, risk: answers.risky.type === "noul" ? answers.risky.noul : null };
 }));
-
-return {
-  risky: results.filter((r) => r.risk !== null && r.risk > 0.7),
-  unanswered: results.filter((r) => r.risk === null).map((r) => r.sha),
-};
+return results.filter((r) => r.risk === null || r.risk > 0.7);
 ```
 
-## Decisions API
-
-`system1.decide({ state, questions })`
-
-- `state` is a string, object or array, nested at most 64 levels deep.
-- `questions` maps names (1–64 chars: `A-Z a-z 0-9 _ -`) to questions. Answers come back under the same names.
-
-Unknown fields are rejected. Every question accepts optional `instructions`. Instructions and criteria must not be blank.
-
-| `type` | `criteria` | Answer |
-| --- | --- | --- |
-| `noul` | optional `{ true, false }`; needs `instructions` if omitted | `noul`: probability 0–1 |
-| `choice` | required `{ id: "description", … }`, at least 2 | `choice`: an id; optional `probabilities` |
-| `score` | required `["lowest", …, "highest"]`, at least 2 | `score`: probability-weighted level from 0 to `length - 1`, often fractional; optional `probabilities` and `legend` |
-
-Non-refusal answers may also include `confidence`. Optional fields are `null` when missing. **Any answer can be `{ type: "refusal" }`, so always check `answer.type`.**
+Several question types in one decision:
 
 ```js
-const { answers: a } = await system1.decide({
+const { answers: a } = await tools.system1.decide({
   state: "The export button does nothing in Safari.",
   questions: {
     bug: { type: "noul", instructions: "Is this a bug?" },
@@ -145,150 +150,16 @@ const { answers: a } = await system1.decide({
 return {
   bug: a.bug.type === "noul" ? a.bug.noul : null,
   area: a.area.type === "choice" ? a.area.choice : null,
-  severity: a.severity.type === "score" ? a.severity.score : null,
+  severity: a.severity.type === "score" ? Math.round(a.severity.score) : null,
 };
 ```
 
-Score probability and legend keys use canonical decimal levels such as `"0"` and `"1"`. Sparse maps are allowed. Probability maps must sum to 1 within 0.02. Responses are also checked for internal consistency:
-
-- A `choice` must be at least as probable as every other listed choice, within 0.01. Ties are accepted. If the chosen id is missing from a sparse map, no listed choice may be more probable than the mass left unlisted.
-- A `score` must be within `0.005 × (1 + sum of listed levels)` score units of the probability-weighted level of its `probabilities`. If the map sums to less or more than 1, the allowed range widens by the missing or excess mass times the highest level.
-
-Responses that fail validation reject with `invalid_response`. The server never corrects or renormalizes a response.
-
-These tolerances are this server's own policy. OpenRouter doesn't document how providers round probabilities or scores. They are sized so that a provider rounding each probability and the score independently to two decimals still passes. Coarser rounding can be rejected even though the response is otherwise legitimate.
-
-## Configuration
-
-The server looks for config in this order:
-
-1. `--config <path>`, which must exist.
-2. `$XDG_CONFIG_HOME/sistem-jedan/config.toml`, falling back to `~/.config/sistem-jedan/config.toml`.
-3. If neither exists, the server starts without a provider and `system1.decide()` rejects with `provider_not_configured`.
-
-```toml
-[provider]                     # required
-endpoint = "https://openrouter.ai/api/alpha/decisions"   # https, no credentials/query/fragment
-model = "typesafe/jev-1.14"
-api_key = "<your OpenRouter API key>"
-
-[execution]                    # optional; defaults shown
-timeout_seconds = 5            # whole execution, including HTTP (1–3600)
-memory_limit_mb = 64           # QuickJS backing allocations
-# vcpu_per_execution = 0.2      # CPU share per execution (0–1]; unset = no cap
-max_concurrent_requests = 8    # in-flight inference requests, shared across executions
-max_concurrent_executions = 4   # live QuickJS runtimes, shared across the server
-max_calls_per_execution = 32   # decide() calls per execute
-max_decision_input_total_mb = 8 # serialized decide() input admitted per execute
-```
-
-Unknown keys are rejected. An invalid config is logged to stderr, and the server exits. If your scripts chain several decisions, raise `timeout_seconds`.
-
-**Keep the file at mode `600` and never commit it.** The key is never logged, returned to the agent or exposed to JavaScript.
-
-## Running over HTTP
-
-By default the server speaks MCP over stdio. Pass `--http <address>` to serve [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http) at `/mcp` instead:
-
-```sh
-sistem-jedan --http 127.0.0.1:8080
-claude mcp add --scope user --transport http sistem-jedan http://127.0.0.1:8080/mcp
-```
-
-The server accepts only `Host` headers of `localhost`, `127.0.0.1` and `::1`, which blocks DNS rebinding. To reach it under another name, bind a public address and allow each hostname clients use with `--allowed-host` (repeatable; add `name:port` to allow only that port):
-
-```sh
-sistem-jedan --http 0.0.0.0:8080 --allowed-host mcp.example.com
-```
-
-Other requests get `403 Forbidden`. Every HTTP session shares one set of execution and request limits. SIGINT or SIGTERM closes open sessions and stops the server.
-
-> **There is no authentication.** Anyone who can reach the port can run scripts and spend your OpenRouter credit. Keep it on loopback or a private network, or put it behind a reverse proxy that authenticates and terminates TLS.
-
-## Limits and sandbox
-
-Every admitted `execute` call gets a fresh QuickJS runtime. Scripts have no filesystem, environment variables, modules, timers or network access other than `system1.decide()`.
-
-| Limit | Exceeded → |
-| --- | --- |
-| `timeout_seconds` | `timeout` (also stops infinite loops) |
-| `memory_limit_mb` | `out_of_memory` |
-| `vcpu_per_execution` | CPU-bound code is paused to stay under the share; it gets less done before `timeout` |
-| `max_concurrent_executions` | `execution_capacity` immediately, before runtime creation |
-| `max_concurrent_requests` | extra calls queue, and the wait counts toward the deadline |
-| `max_calls_per_execution` | `call_limit_exceeded` |
-| `max_decision_input_total_mb` | `input_budget_exceeded` |
-| 1 MiB of UTF-8 JavaScript source (fixed) | `invalid_arguments` |
-| 1 MiB of serialized JSON per `decide()` argument (fixed) | `invalid_input` (uses up neither budget) |
-| 1 MiB of serialized UTF-8 JSON in the returned result (fixed) | `result_too_large` (filter or aggregate in JavaScript before returning) |
-
-The memory limit counts live QuickJS backing allocations, including runtime initialization, arenas and allocator headers. It excludes global allocator overhead, any temporary space used internally by the global allocator during reallocation, and separate allocations made by Rust, the transport or the HTTP client. It is not a limit on process memory.
-
-Each `decide()` call has two independent per-execution budgets. Its serialized input is charged to `max_decision_input_total_mb` as soon as it fits the 1 MiB per-decision limit, before it is parsed and validated, and those bytes stay charged for the rest of the execution, whether the call fails validation, fails at the provider, times out or succeeds. One call is charged to `max_calls_per_execution` once the input passes validation, even if the call fails later, so invalid input spends input bytes but no calls. The input budget limits how much serialized JSON an execution can hand to the Rust side, not the Rust heap or process RSS: parsed requests take more memory than their JSON, and requests waiting for an inference slot stay in memory until they run.
-
-Each execution runs on its own thread, so CPU-bound scripts don't delay MCP requests or inference responses. With `vcpu_per_execution`, the server measures each execution's thread CPU time and pauses it whenever it gets ahead of its share, so busy scripts use at most `max_concurrent_executions` × `vcpu_per_execution` CPUs in total. Time spent waiting on `system1.decide()` earns at most 10 ms of extra CPU, and a single native call, such as filling a large typed array, is only paused after it returns. To size a container, give it that much CPU plus some headroom for the server. For memory, start from about 60 MB + `max_concurrent_executions` × (`memory_limit_mb` + a few times `max_decision_input_total_mb`) and add headroom. This is an estimate, not a guaranteed upper bound: allocations outside QuickJS, such as parsed decision requests, HTTP buffers and responses, aren't capped.
-
-Some MCP clients, including Claude Code, run tool calls one at a time, so a single agent rarely reaches `max_concurrent_executions`. Put independent decisions in one script with `Promise.all` to use `max_concurrent_requests`.
-
-## Errors
-
-An execution ends when the returned promise settles, the deadline expires, the runtime runs out of memory, or MCP cancels the request. Every deadline expiration is `timeout`, including when the returned promise stays pending. A backing allocation failure ends the execution even if JavaScript catches the resulting exception. Execution diagnostics are limited to 8 KiB of UTF-8.
-
-- If the code returns nothing, it fails with `missing_return`. If the return value can't be converted to JSON, it fails with `unsupported_result`.
-- A rejection that propagates through the returned promise fails with `exception`.
-- **Detached promises** (neither awaited nor returned) may never finish, and their rejections are ignored.
-
-A failed `execute` call returns `isError: true` with:
-
-```json
-{ "error": { "kind": "timeout", "message": "execution exceeded the 5000ms deadline" } }
-```
-
-The possible kinds are `invalid_arguments`, `execution_capacity`, `exception`, `timeout`, `out_of_memory`, `missing_return`, `unsupported_result`, `result_too_large`, `engine` and `json`.
-
-A failed `system1.decide()` call rejects with a `System1Error` that has a `kind` property:
-
-| `kind` | Meaning |
-| --- | --- |
-| `provider_not_configured` | no config file |
-| `invalid_input` | bad, unserializable or oversized input |
-| `call_limit_exceeded` | per-execution call budget used up |
-| `input_budget_exceeded` | per-execution decision input budget used up |
-| `authentication` | HTTP 401/403: check `api_key` |
-| `http`, `timeout`, `transport` | other HTTP, timeout or network failures |
-| `invalid_response` | response didn't match the questions |
-
-To keep partial results, use `Promise.allSettled`:
+Keeping partial results when some decisions fail:
 
 ```js
 const items = ["first", "second", "third"];
 const settled = await Promise.allSettled(items.map((item) =>
-  system1.decide({ state: item, questions: { relevant: { type: "noul", instructions: "Is this relevant?" } } })
+  tools.system1.decide({ state: item, questions: { relevant: { type: "noul", instructions: "Is this relevant?" } } })
 ));
-return settled.map((s) => s.status === "fulfilled" ? s.value.answers.relevant : { error: s.reason.kind });
+return settled.map((s) => s.status === "fulfilled" ? s.value.answers.relevant : { error: s.reason.message });
 ```
-
-## Other ways to install
-
-```sh
-nix run github:davidabram/sistem-jedan -- --config ./config.toml   # run without installing
-nix profile add .                                                  # from a local checkout
-nix profile upgrade sistem-jedan                                   # upgrade
-```
-
-With NixOS or home-manager, add `inputs.sistem-jedan.url = "github:davidabram/sistem-jedan"` and install `inputs.sistem-jedan.packages.${pkgs.stdenv.hostPlatform.system}.default`. Then register the binary with `"$(command -v sistem-jedan)"`.
-
-Don't register a `/nix/store/...` path from `./result`. It breaks after garbage collection.
-
-## Development
-
-```sh
-nix develop        # or `direnv allow`
-nix build          # binary in ./result
-cargo fmt
-cargo clippy       # pedantic lints enabled
-nix flake check    # builds the package and runs its cargo tests
-nix fmt flake.nix
-```
-
-MCP traffic goes over stdio, logs go to stderr, and the server exits when stdin closes. With `--http`, it runs until it gets SIGINT or SIGTERM.

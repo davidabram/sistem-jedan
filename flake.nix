@@ -52,8 +52,10 @@
                   ./src
                 ];
               };
-              cargoLock.lockFile = ./Cargo.lock;
-              nativeCheckInputs = [ pkgs.cacert ];
+              cargoLock = {
+                lockFile = ./Cargo.lock;
+                outputHashes."ibex-agent-0.1.0" = "sha256-V4tdHZSc3oYRDz0HxMJAjpKVj/iJsl3/ZjHzFeERkGE=";
+              };
               meta.mainProgram = "sistem-jedan";
             };
       });
