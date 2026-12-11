@@ -52,11 +52,15 @@ async fn serve() -> Result<(), Error> {
     let config = config::load()?;
     let timeout = Duration::from_secs(config.execution.timeout_seconds);
     let client = decisions::Client::new(config.provider, timeout)?;
-    mcp::Server::new(client, timeout)
+    let server = mcp::Server::new(client, timeout);
+    let session = server
+        .clone()
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|error| Error::Initialize(error.to_string()))?
         .waiting()
-        .await?;
+        .await;
+    server.drain().await;
+    session?;
     Ok(())
 }

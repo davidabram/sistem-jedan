@@ -5,13 +5,13 @@
 //! message size itself, keeps credentials and the Decisions API client to itself, and enforces
 //! one deadline over the whole execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -53,6 +53,8 @@ pub(super) enum Error {
     FrameTooLarge,
     #[error("worker protocol violation: {0}")]
     Protocol(String),
+    #[error("execution supervisor failed: {0}")]
+    Supervisor(tokio::task::JoinError),
     #[error("worker exited unexpectedly ({status}){stderr}")]
     Exited { status: String, stderr: String },
 }
@@ -83,6 +85,7 @@ enum Message {
     RunResult {
         run_id: String,
         ok: bool,
+        #[serde(default, deserialize_with = "present")]
         result: Option<Value>,
         result_summary: Option<String>,
         error: Option<RunError>,
@@ -160,6 +163,7 @@ async fn drive(
     start(&mut stdin, &mut frames, code, deadline).await?;
 
     let mut calls: u32 = 0;
+    let mut seen: HashSet<u64> = HashSet::new();
     let mut pending: HashMap<u64, AbortHandle> = HashMap::new();
     loop {
         let message = tokio::select! {
@@ -193,7 +197,7 @@ async fn drive(
                         decisions::MAX_CALLS
                     )));
                 }
-                if pending.contains_key(&call_id) {
+                if !seen.insert(call_id) {
                     return Err(Error::Protocol(format!("duplicate call ID {call_id}")));
                 }
                 let client = Arc::clone(client);
@@ -339,6 +343,11 @@ fn finish(
         return Err(Error::ResultTooLarge);
     }
     Ok(result)
+}
+
+/// Deserializes a field that is present, keeping an explicit `null` as `Some(Value::Null)`.
+fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 fn check_run(run_id: &str) -> Result<(), Error> {

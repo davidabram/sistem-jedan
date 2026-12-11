@@ -38,7 +38,7 @@ The server speaks MCP over stdio only. To register it with Claude Code:
 claude mcp add --scope user --transport stdio sistem-jedan -- ~/.nix-profile/bin/sistem-jedan
 ```
 
-`execute` takes `{ "code": string }`, in JavaScript or TypeScript. Top-level `await` works. The code must `return` a JSON-serializable value or end with an expression, which comes back as `{ "result": value }`. A failed execution returns `isError: true` with a text message.
+`execute` takes `{ "code": string }`, in JavaScript or TypeScript. Top-level `await` works. The code must `return` a JSON-serializable value or end with an expression, which comes back as `{ "result": value }`. `null` is a valid result. `undefined` and no value are errors. A failed execution returns `isError: true` with a text message.
 
 `tools.system1.decide({ state, questions })`:
 
@@ -76,12 +76,12 @@ There is one executable with three modes:
 - `sistem-jedan --worker` is Ibex's own NDJSON worker (`ibex_agent::worker::run_worker`). The server starts a fresh one for every `execute` call and kills it afterwards. There is no pool and no reuse.
 - `sistem-jedan --sandbox-selftest` runs Ibex's strict OS sandbox self-test and exits.
 
-The worker modes are chosen before the Tokio runtime starts and before any configuration or credentials are read. For each execution the server:
+The worker modes are chosen before the Tokio runtime starts and before any configuration or credentials are read. For each execution the server starts a supervisor task that owns the execution slot, the worker process and the worker's decisions. The supervisor:
 
 1. Starts `sistem-jedan --worker` with an empty environment and piped stdin, stdout and stderr.
 2. Sends Ibex's `initTools` message, registering `system1.decide` as the only tool, then a `run` message with the code, the fuel budget, the remaining time and a grant of only `system1.decide`.
 3. Answers each `toolCall` from the worker by running the decision in the server and sending back a `toolResult`, until the worker sends `runResult`.
-4. Cancels and joins outstanding decisions, kills and reaps the worker, and only then frees the execution slot. This happens after success, failure, timeout, cancellation, a crash or a protocol error.
+4. Cancels and joins outstanding decisions, kills and reaps the worker, and only then frees the execution slot. This happens after success, failure, timeout, cancellation, a crash or a protocol error, and also if the MCP request handler is dropped, which cancels the supervisor but doesn't stop its cleanup. When the server shuts down, it waits for every supervisor to finish.
 
 One deadline, measured by the server, covers worker startup, compilation, execution, decisions and handling the result.
 
@@ -89,7 +89,8 @@ One deadline, measured by the server, covers worker startup, compilation, execut
 
 The worker is treated as untrusted. It has no credentials, and the server checks everything it sends:
 
-- Only `initToolsResult`, `toolCall`, `cancelTool`, `runResult` and `error` messages are accepted, each with a fixed shape. Anything else, an unknown run ID, a duplicate call ID or a message over 8 MiB ends the execution and kills the worker.
+- Only `initToolsResult`, `toolCall`, `cancelTool`, `runResult` and `error` messages are accepted, each with a fixed shape. Anything else, an unknown run ID, a call ID used earlier in the execution or a message over 8 MiB ends the execution and kills the worker.
+- Replies to a cancelled call are dropped, never sent to the worker.
 - Calls to any tool other than `system1.decide`, or more than 32 calls, end the execution. The server validates every request and response itself and limits inference to 8 concurrent requests across all executions.
 
 The worker confines itself with Ibex's strict OS sandbox before it reads any input, and exits if any step fails. Execution never falls back to running in the server process. The sandbox:

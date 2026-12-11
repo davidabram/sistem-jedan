@@ -8,8 +8,9 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde::Deserialize;
-use serde_json::json;
-use tokio::sync::Semaphore;
+use serde_json::{Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 use crate::decisions::{self, Client};
 use crate::execution;
@@ -38,6 +39,35 @@ impl Server {
             timeout,
             executions: Arc::new(Semaphore::new(MAX_CONCURRENT_EXECUTIONS)),
         }
+    }
+
+    /// Waits for every execution to finish its cleanup and release its slot.
+    pub(super) async fn drain(&self) {
+        let permits = u32::try_from(MAX_CONCURRENT_EXECUTIONS).unwrap_or(u32::MAX);
+        let _ = self.executions.acquire_many(permits).await;
+    }
+
+    /// Runs `code` in a supervisor task that owns the execution slot, the worker and its
+    /// inference tasks, and releases the slot only after cleanup.
+    ///
+    /// Cancelling `cancellation` or dropping the returned future cancels the execution; the
+    /// supervisor still kills and reaps the worker before it ends.
+    async fn supervise(
+        &self,
+        code: String,
+        permit: OwnedSemaphorePermit,
+        cancellation: &CancellationToken,
+    ) -> Result<Value, execution::Error> {
+        let token = cancellation.child_token();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let timeout = self.timeout;
+        let client = Arc::clone(&self.client);
+        let supervisor = tokio::spawn(async move {
+            let result = execution::run(&code, timeout, &client, &token).await;
+            drop(permit);
+            result
+        });
+        supervisor.await.map_err(execution::Error::Supervisor)?
     }
 
     fn tool(&self) -> Tool {
@@ -126,9 +156,7 @@ impl ServerHandler for Server {
                 "all {MAX_CONCURRENT_EXECUTIONS} execution slots are busy"
             )));
         };
-        let result = execution::run(&code, self.timeout, &self.client, &context.ct).await;
-        // The worker is reaped and its inference tasks joined before the slot is released.
-        drop(permit);
+        let result = self.supervise(code, permit, &context.ct).await;
         Ok(match result {
             Ok(result) => CallToolResult::structured(json!({ "result": result })).into(),
             Err(error) => failure(error.to_string()),
