@@ -131,7 +131,13 @@ impl ServerHandler for Server {
         let runtime = tokio::runtime::Handle::current();
         let execution = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            js::run(&code, timeout, client, &context.ct, &runtime)
+            let result = js::run(&code, timeout, client, &context.ct, &runtime);
+            // Return the dropped sandbox's freed heap to the OS.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            unsafe {
+                libc::malloc_trim(0);
+            }
+            result
         });
         Ok(match execution.await {
             Ok(Ok(result)) => CallToolResult::structured(json!({ "result": result })).into(),

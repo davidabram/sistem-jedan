@@ -1822,6 +1822,7 @@ version = "0.1.0"
 dependencies = [
  "ibex-agent",
  "ibex-vm",
+ "libc",
  "reqwest",
  "rmcp",
  "serde",
