@@ -16,10 +16,6 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
-    #[error("at most {MAX_CALLS} calls are allowed per execution")]
-    CallLimit,
-    #[error("input is not JSON-serializable")]
-    Unserializable,
     #[error("serialized input exceeds {MAX_INPUT_BYTES} bytes")]
     InputTooLarge,
     #[error("invalid input: {0}")]

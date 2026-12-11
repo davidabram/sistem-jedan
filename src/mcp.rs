@@ -42,7 +42,7 @@ impl Server {
 
     fn tool(&self) -> Tool {
         let description = format!(
-            r#"Runs `code` as the body of an async function in a fresh QuickJS runtime and returns {{"result": value}}. Use top-level `await` and explicitly `return` a JSON-serializable value. Scripts have no filesystem, environment, module, timer or network access. The only host API is `system1.decide({{state, questions}})`, which calls the Decisions API and resolves to {{id, model, provider, answers, usage}} with answers keyed by question name.
+            r#"Runs `code`, JavaScript or TypeScript, in a fresh Ibex sandbox and returns {{"result": value}}. Top-level `await` works. `return` a JSON-serializable value or end with an expression. Scripts have no filesystem, environment, module, timer, network, `eval` or `Function` access, and built-in objects are frozen. The only host API is `tools.system1.decide({{state, questions}})`, which calls the Decisions API and resolves to {{id, model, provider, answers, usage}} with answers keyed by question name.
 
 - `state` is a string, object or array.
 - `questions` maps names (1–{name} ASCII letters, digits, `_` or `-`) to questions. Each takes optional `instructions`. Unknown fields are rejected.
@@ -51,13 +51,14 @@ impl Server {
 - `score`: `criteria` lists at least 2 level descriptions in ascending order. Answer: `score` from 0 to criteria.length − 1, often fractional, with optional `probabilities` and `legend`.
 - Answers may include `confidence`. Any answer can be `{{type: "refusal"}}`, so check `answer.type` first.
 
-Run independent decisions concurrently with Promise.all, or Promise.allSettled to keep partial results. A failed decision rejects with an Error.
+Run independent decisions concurrently with Promise.all, or Promise.allSettled to keep partial results. A failed decision rejects with an Error. A call without `state` or `questions`, with non-JSON input or over the call limit throws a TypeError immediately.
 
-Example: `const d = await system1.decide({{state: "Checkout fails in Safari", questions: {{bug: {{type: "noul", instructions: "Is this a bug?"}}}}}}); const a = d.answers.bug; return a.type === "noul" ? a.noul : null;`
+Example: `const d = await tools.system1.decide({{state: "Checkout fails in Safari", questions: {{bug: {{type: "noul", instructions: "Is this a bug?"}}}}}}); const a = d.answers.bug; return a.type === "noul" ? a.noul : null;`
 
-Limits: a {timeout} s deadline per execution covering both JavaScript and pending decisions, a {memory} MiB QuickJS heap, {calls} decide() calls per execution (every call counts), {input} MiB of JSON per decide() input, {result} MiB of JSON in the result and {source} MiB of source. At most {executions} executions and {requests} inference requests run at once; extra executions fail immediately. Promises still pending at the deadline fail the execution with a timeout."#,
+Limits: a {timeout} s deadline per execution covering both JavaScript and pending decisions, {fuel} million fuel units of interpreted instructions, a {memory} MiB heap, {calls} decide() calls per execution, {input} MiB of JSON per decide() input, {result} MiB of JSON in the result and {source} MiB of source. Running out of time, fuel or memory stops the execution and can't be caught. At most {executions} executions and {requests} inference requests run at once; extra executions fail immediately. An execution fails if it ends with a promise that can never settle."#,
             name = decisions::MAX_QUESTION_NAME_BYTES,
             timeout = self.timeout.as_secs(),
+            fuel = js::FUEL_BUDGET / 1_000_000,
             memory = js::MEMORY_LIMIT >> 20,
             calls = decisions::MAX_CALLS,
             input = decisions::MAX_INPUT_BYTES >> 20,
@@ -130,7 +131,7 @@ impl ServerHandler for Server {
         let runtime = tokio::runtime::Handle::current();
         let execution = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            runtime.block_on(js::run(&code, timeout, client, context.ct))
+            js::run(&code, timeout, client, &context.ct, &runtime)
         });
         Ok(match execution.await {
             Ok(Ok(result)) => CallToolResult::structured(json!({ "result": result })).into(),
