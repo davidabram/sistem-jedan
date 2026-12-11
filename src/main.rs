@@ -1,7 +1,8 @@
 mod config;
 mod decisions;
-mod js;
+mod execution;
 mod mcp;
+mod worker;
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -21,8 +22,23 @@ enum Error {
     Session(#[from] JoinError),
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    // Worker modes run before Tokio starts, configuration is read or credentials are loaded.
+    match std::env::args_os().nth(1) {
+        Some(arg) if arg == "--worker" => return worker::main(),
+        Some(arg) if arg == "--sandbox-selftest" => return worker::selftest(),
+        _ => {}
+    }
+    match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(error) => {
+            eprintln!("sistem-jedan: failed to start runtime: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> ExitCode {
     match serve().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

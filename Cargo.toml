@@ -6,15 +6,14 @@ publish = false
 
 [dependencies]
 ibex-agent = { git = "https://github.com/expo/ibex", rev = "268e3c896c5f43aaaef7de769fb6caf51cadbe67", default-features = false }
-ibex-vm = { git = "https://github.com/expo/ibex", rev = "268e3c896c5f43aaaef7de769fb6caf51cadbe67", default-features = false }
-libc = "0.2"
+futures-util = { version = "0.3", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "io-std", "sync", "time"] }
-tokio-util = { version = "0.7.20", default-features = false }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "io-std", "io-util", "process", "sync", "time"] }
+tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
 toml = { version = "1.2.1", default-features = false, features = ["std", "serde", "parse"] }
 
 [lints.clippy]

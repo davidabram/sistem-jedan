@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use reqwest::Url;
 use serde::Deserialize;
 
-const MAX_TIMEOUT_SECONDS: u64 = 3600;
+pub(super) const MAX_TIMEOUT_SECONDS: u64 = 3600;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
-    #[error("usage: sistem-jedan [CONFIG_PATH]")]
+    #[error("usage: sistem-jedan [CONFIG_PATH | --sandbox-selftest]")]
     Usage,
     #[error("cannot locate the configuration file; pass its path or set HOME")]
     NoPath,

@@ -12,7 +12,7 @@ use serde_json::json;
 use tokio::sync::Semaphore;
 
 use crate::decisions::{self, Client};
-use crate::js;
+use crate::execution;
 
 const EXECUTE: &str = "execute";
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
@@ -42,7 +42,7 @@ impl Server {
 
     fn tool(&self) -> Tool {
         let description = format!(
-            r#"Runs `code`, JavaScript or TypeScript, in a fresh Ibex sandbox and returns {{"result": value}}. Top-level `await` works. `return` a JSON-serializable value or end with an expression. Scripts have no filesystem, environment, module, timer, network, `eval` or `Function` access, and built-in objects are frozen. The only host API is `tools.system1.decide({{state, questions}})`, which calls the Decisions API and resolves to {{id, model, provider, answers, usage}} with answers keyed by question name.
+            r#"Runs `code`, JavaScript or TypeScript, in a fresh, OS-sandboxed Ibex worker process and returns {{"result": value}}. Top-level `await` works. `return` a JSON-serializable value or end with an expression. Scripts have no filesystem, environment, module, timer, network, `eval` or `Function` access, and built-in objects are frozen. The only host API is `tools.system1.decide({{state, questions}})`, which calls the Decisions API and resolves to {{id, model, provider, answers, usage}} with answers keyed by question name.
 
 - `state` is a string, object or array.
 - `questions` maps names (1–{name} ASCII letters, digits, `_` or `-`) to questions. Each takes optional `instructions`. Unknown fields are rejected.
@@ -58,11 +58,11 @@ Example: `const d = await tools.system1.decide({{state: "Checkout fails in Safar
 Limits: a {timeout} s deadline per execution covering both JavaScript and pending decisions, {fuel} million fuel units of interpreted instructions, a {memory} MiB heap, {calls} decide() calls per execution, {input} MiB of JSON per decide() input, {result} MiB of JSON in the result and {source} MiB of source. Running out of time, fuel or memory stops the execution and can't be caught. At most {executions} executions and {requests} inference requests run at once; extra executions fail immediately. An execution fails if it ends with a promise that can never settle."#,
             name = decisions::MAX_QUESTION_NAME_BYTES,
             timeout = self.timeout.as_secs(),
-            fuel = js::FUEL_BUDGET / 1_000_000,
-            memory = js::MEMORY_LIMIT >> 20,
+            fuel = execution::FUEL_BUDGET / 1_000_000,
+            memory = execution::MEMORY_LIMIT >> 20,
             calls = decisions::MAX_CALLS,
             input = decisions::MAX_INPUT_BYTES >> 20,
-            result = js::MAX_RESULT_BYTES >> 20,
+            result = execution::MAX_RESULT_BYTES >> 20,
             source = MAX_SOURCE_BYTES >> 20,
             executions = MAX_CONCURRENT_EXECUTIONS,
             requests = decisions::MAX_CONCURRENT_REQUESTS,
@@ -126,23 +126,12 @@ impl ServerHandler for Server {
                 "all {MAX_CONCURRENT_EXECUTIONS} execution slots are busy"
             )));
         };
-        let timeout = self.timeout;
-        let client = Arc::clone(&self.client);
-        let runtime = tokio::runtime::Handle::current();
-        let execution = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let result = js::run(&code, timeout, client, &context.ct, &runtime);
-            // Return the dropped sandbox's freed heap to the OS.
-            #[cfg(all(target_os = "linux", target_env = "gnu"))]
-            unsafe {
-                libc::malloc_trim(0);
-            }
-            result
-        });
-        Ok(match execution.await {
-            Ok(Ok(result)) => CallToolResult::structured(json!({ "result": result })).into(),
-            Ok(Err(error)) => failure(error.to_string()),
-            Err(error) => failure(format!("execution thread failed: {error}")),
+        let result = execution::run(&code, self.timeout, &self.client, &context.ct).await;
+        // The worker is reaped and its inference tasks joined before the slot is released.
+        drop(permit);
+        Ok(match result {
+            Ok(result) => CallToolResult::structured(json!({ "result": result })).into(),
+            Err(error) => failure(error.to_string()),
         })
     }
 }
